@@ -1,0 +1,2 @@
+-- AlterTable
+ALTER TABLE "Unit" ADD COLUMN     "maxDogs" INTEGER NOT NULL DEFAULT 1;

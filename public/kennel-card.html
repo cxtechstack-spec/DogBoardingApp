@@ -127,11 +127,20 @@
     return new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
   }
 
+  // Dog/owner values are free text typed into GHL, so they're escaped
+  // before going into innerHTML.
+  function escapeHtml(text) {
+    return String(text ?? '').replace(/[&<>"']/g, (char) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    })[char]);
+  }
+
+  // value is plain text and gets escaped here, so callers pass it unescaped.
   function fieldSection(label, value) {
     return `
       <div class="section">
         <div class="section-label">${label}</div>
-        <div class="section-value">${value ? value : '<span class="empty">None on file</span>'}</div>
+        <div class="section-value">${value ? escapeHtml(value) : '<span class="empty">None on file</span>'}</div>
       </div>
     `;
   }
@@ -146,7 +155,7 @@
     const res = await fetch(API(`/api/bookings/${bookingId}`));
     if (!res.ok) {
       const { error } = await res.json().catch(() => ({}));
-      content.innerHTML = `<p class="error-text">${error || 'Could not load this booking.'}</p>`;
+      content.innerHTML = `<p class="error-text">${escapeHtml(error || 'Could not load this booking.')}</p>`;
       return;
     }
     const { booking } = await res.json();
@@ -159,16 +168,18 @@
 
     content.innerHTML = `
       <div class="card">
-        <div class="dog-name">${dog.name || 'Unnamed dog'}${dog.breed ? ` — ${dog.breed}` : ''}</div>
-        <div class="sub-line">${booking.unit?.name || 'No unit assigned'} · ${SERVICE_LABELS[booking.serviceType] || booking.serviceType} · ${formatDate(start)} – ${formatDate(end)}</div>
+        <div class="dog-name">${escapeHtml(dog.name || 'Unnamed dog')}${dog.breed ? ` — ${escapeHtml(dog.breed)}` : ''}</div>
+        <div class="sub-line">${escapeHtml(booking.unit?.name || 'No unit assigned')} · ${SERVICE_LABELS[booking.serviceType] || booking.serviceType} · ${formatDate(start)} – ${formatDate(end)}</div>
 
-        ${dog.behavioral ? `<div class="behavioral-alert">⚠️ Behavioral Notes: ${dog.behavioral}</div>` : ''}
+        ${dog.behavioral ? `<div class="behavioral-alert">⚠️ Behavioral Notes: ${escapeHtml(dog.behavioral)}</div>` : ''}
+        ${dog.allergies ? `<div class="behavioral-alert">⚠️ Allergies: ${escapeHtml(dog.allergies)}</div>` : ''}
 
         <div class="grid-2">
           ${fieldSection('Feeding Instructions', dog.feeding)}
           ${fieldSection('Medications', dog.meds)}
         </div>
         ${fieldSection('Notes', dog.notes)}
+        ${fieldSection('Vet', [dog.vetName, dog.vetPhone].filter(Boolean).join(' · '))}
         ${fieldSection('Owner', owner.name ? `${owner.name}${owner.phone ? ' · ' + owner.phone : ''}` : null)}
       </div>
     `;

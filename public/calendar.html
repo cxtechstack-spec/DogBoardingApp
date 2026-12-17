@@ -134,8 +134,26 @@
     .cal-booking.deposit-unpaid { box-shadow: inset 0 0 0 2px #f59e0b; }
 
     .cal-unit-label.pending-label { color: #b45309; font-style: italic; }
+    .cal-unit-label .unit-thumb {
+      width: 28px;
+      height: 28px;
+      border-radius: 5px;
+      object-fit: cover;
+      margin-right: 8px;
+      flex: none;
+    }
+    .cal-unit-label .unit-capacity { margin-left: 6px; font-size: 11px; font-weight: 400; color: #888; }
 
     .cal-day-cell.drag-over { background: #eef2ff; }
+
+    /* The bar text lives in its own span so long labels end in "…" inside the
+       bar instead of spilling into the next day (see fitBarLabels). */
+    .cal-booking .bar-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+
+    /* Month view: days before the 1st / after the last of the month. */
+    .cal-day-cell.outside-month { background: #f7f7f7; }
+    .cal-header.outside-month { color: #aaa; }
+    .cal-header.month-day { text-align: center; padding: 8px 2px; }
 
     .empty-state { color: #888; font-size: 13px; padding: 16px; }
   </style>
@@ -153,6 +171,7 @@
   <div class="toolbar-group">
     <button id="day-btn" onclick="setViewMode('day')">Day</button>
     <button id="week-btn" onclick="setViewMode('week')">Week</button>
+    <button id="month-btn" onclick="setViewMode('month')">Month</button>
   </div>
 </div>
 
@@ -162,6 +181,7 @@
   </div>
 </div>
 
+<script src="booking-edit.js"></script>
 <script>
   const DAY_MS = 24 * 60 * 60 * 1000;
   const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -178,17 +198,37 @@
   }
 
   const state = {
-    viewMode: 'week', // 'day' | 'week'
+    viewMode: 'week', // 'day' | 'week' | 'month'
     rangeStart: todayUTC(),
+    // Month view: the 1st of the month being shown (UTC).
+    monthAnchor: null,
   };
+
+  function firstOfMonth(d) {
+    return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
+  }
 
   function rangeLength() {
     return state.viewMode === 'week' ? 7 : 1;
   }
 
+  // Month view runs from the Sunday on or before the 1st to the Saturday on
+  // or after the last day, so the grid is always full weeks (5 or 6 of them).
   function rangeDays() {
+    if (state.viewMode === 'month') {
+      const anchor = state.monthAnchor;
+      const lastOfMonth = new Date(Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth() + 1, 0));
+      const first = new Date(anchor.getTime() - anchor.getUTCDay() * DAY_MS);
+      const last = new Date(lastOfMonth.getTime() + (6 - lastOfMonth.getUTCDay()) * DAY_MS);
+      const count = daysBetween(first, last) + 1;
+      return Array.from({ length: count }, (_, i) => new Date(first.getTime() + i * DAY_MS));
+    }
     const n = rangeLength();
     return Array.from({ length: n }, (_, i) => new Date(state.rangeStart.getTime() + i * DAY_MS));
+  }
+
+  function isOutsideShownMonth(d) {
+    return state.viewMode === 'month' && d.getUTCMonth() !== state.monthAnchor.getUTCMonth();
   }
 
   function rangeEnd() {
@@ -216,6 +256,9 @@
   }
 
   function formatRangeLabel() {
+    if (state.viewMode === 'month') {
+      return state.monthAnchor.toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+    }
     const days = rangeDays();
     const first = days[0];
     const last = days[days.length - 1];
@@ -224,15 +267,29 @@
   }
 
   function shiftRange(direction) {
+    if (state.viewMode === 'month') {
+      // Date.UTC rolls month 12 / -1 over into the next / previous year.
+      state.monthAnchor = new Date(Date.UTC(state.monthAnchor.getUTCFullYear(), state.monthAnchor.getUTCMonth() + direction, 1));
+      loadCalendar();
+      return;
+    }
     const step = rangeLength() * direction;
     state.rangeStart = new Date(state.rangeStart.getTime() + step * DAY_MS);
     loadCalendar();
   }
 
   function setViewMode(mode) {
+    if (mode === 'month' && state.viewMode !== 'month') {
+      state.monthAnchor = firstOfMonth(state.rangeStart);
+    } else if (mode !== 'month' && state.viewMode === 'month'
+      && firstOfMonth(state.rangeStart).getTime() !== state.monthAnchor.getTime()) {
+      // Coming back from a different month: start Day/Week on that month's 1st.
+      state.rangeStart = state.monthAnchor;
+    }
     state.viewMode = mode;
     document.getElementById('day-btn').classList.toggle('active', mode === 'day');
     document.getElementById('week-btn').classList.toggle('active', mode === 'week');
+    document.getElementById('month-btn').classList.toggle('active', mode === 'month');
     loadCalendar();
   }
 
@@ -263,6 +320,100 @@
     return { laneAssignment, laneCount: laneEndDates.length };
   }
 
+  // Completed stays show when the dog was actually here, not what was booked.
+  function displayDates(b) {
+    const isCompleted = b.status === 'COMPLETED';
+    return {
+      startDate: new Date((isCompleted && b.actualStartDate) || b.startDate),
+      endDate: new Date((isCompleted && b.actualEndDate) || b.endDate),
+    };
+  }
+
+  // Dog, unit and pool names are typed by people, so they're escaped
+  // before going into innerHTML.
+  function escapeHtml(text) {
+    return String(text ?? '').replace(/[&<>"']/g, (char) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    })[char]);
+  }
+
+  // Only https links ever become an <img> (the server only stores those);
+  // a broken link just disappears rather than showing a broken-image icon.
+  function unitThumbnailHtml(imageUrl) {
+    if (!imageUrl || !String(imageUrl).startsWith('https://')) return '';
+    return `<img class="unit-thumb" src="${escapeHtml(imageUrl)}" alt="" loading="lazy" onerror="this.remove()">`;
+  }
+
+  function formatBarDate(value) {
+    return new Date(value).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  }
+
+  function formatTooltipDate(value) {
+    return new Date(value).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  }
+
+  const STATUS_LABELS = {
+    REQUESTED: 'Requested — not confirmed yet',
+    CONFIRMED: 'Confirmed',
+    ACTIVE: 'Checked in',
+    COMPLETED: 'Completed',
+  };
+
+  // Three versions of a bar's text, longest first; fitBarLabels shows the
+  // longest one that fits the bar's real width. Plain text — escaped when
+  // put into the data attributes.
+  function barLabelVariants(b, prefix) {
+    const { startDate, endDate } = displayDates(b);
+    const name = `${prefix}${b.dog?.name || 'Unknown dog'}`;
+    // A same-day stay reads "Dec 16", not "Dec 16 – Dec 16".
+    const sameDay = formatBarDate(startDate) === formatBarDate(endDate);
+    return [
+      sameDay ? `${name} · ${formatBarDate(startDate)}` : `${name} · ${formatBarDate(startDate)} – ${formatBarDate(endDate)}`,
+      `${name} · Out ${formatBarDate(endDate)}`,
+      name,
+    ];
+  }
+
+  function barLabelHtml(b, prefix) {
+    const [full, mid, short] = barLabelVariants(b, prefix).map(escapeHtml);
+    return `<span class="bar-label" data-full="${full}" data-mid="${mid}" data-short="${short}">${short}</span>`;
+  }
+
+  // The hover tooltip: one fact per line (browsers show newlines in title).
+  function barTooltip(b, hint) {
+    const { startDate, endDate } = displayDates(b);
+    const depositUnpaid = b.status === 'CONFIRMED' && b.deposit?.required && !b.deposit?.paid;
+    const lines = [
+      b.dog?.name || 'Unknown dog',
+      `Owner: ${b.owner?.name || 'Unknown'}`,
+      `Service: ${SERVICE_LABELS[b.serviceType] || b.serviceType}`,
+      `Check-in: ${formatTooltipDate(startDate)}${b.dropOffTime ? ` · drop-off ${formatTime(b.dropOffTime)}` : ''}`,
+      `Check-out: ${formatTooltipDate(endDate)}${b.pickUpTime ? ` · pick-up ${formatTime(b.pickUpTime)}` : ''}`,
+      `Kennel: ${b.unit?.name || 'Not assigned yet'}`,
+      `Status: ${STATUS_LABELS[b.status] || b.status}`,
+    ];
+    if (depositUnpaid) lines.push('⚠️ Deposit unpaid');
+    if (hint) lines.push(hint);
+    return escapeHtml(lines.join('\n'));
+  }
+
+  // Picks each bar's longest label that fits without being cut off. Runs
+  // after drawing and on resize, since bar widths depend on the screen.
+  function fitBarLabels() {
+    document.querySelectorAll('#cal-grid .bar-label').forEach((label) => {
+      for (const key of ['full', 'mid', 'short']) {
+        label.textContent = label.dataset[key];
+        if (label.scrollWidth <= label.clientWidth + 1) break;
+      }
+    });
+  }
+
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(fitBarLabels, 150);
+  });
+
   async function loadCalendar() {
     document.getElementById('range-label').textContent = formatRangeLabel();
 
@@ -274,10 +425,13 @@
     const grid = document.getElementById('cal-grid');
     if (!res.ok) {
       const { error } = await res.json().catch(() => ({}));
-      grid.innerHTML = `<p class="empty-state">${error || 'Could not load calendar.'}</p>`;
+      grid.innerHTML = `<p class="empty-state">${escapeHtml(error || 'Could not load calendar.')}</p>`;
       return;
     }
     const { bookings, pendingRequests, pools } = await res.json();
+    // Kept so a click can open the popup/edit form from the same data the bar was drawn with.
+    bookingsById.clear();
+    [...bookings, ...pendingRequests].forEach((b) => bookingsById.set(b.id, b));
 
     if (!pools.some((p) => p.units.length)) {
       grid.innerHTML = '<p class="empty-state">No units configured yet — add some in Settings first.</p>';
@@ -289,7 +443,11 @@
 
   function renderGrid(grid, days, pools, bookings, pendingRequests) {
     const n = days.length;
-    grid.style.gridTemplateColumns = `140px repeat(${n}, 1fr)`;
+    const isMonth = state.viewMode === 'month';
+    // Month days are narrow, so each gets a minimum width and the calendar
+    // scrolls sideways; Day/Week keep their usual layout.
+    grid.style.gridTemplateColumns = isMonth ? `140px repeat(${n}, minmax(44px, 1fr))` : `140px repeat(${n}, 1fr)`;
+    grid.style.minWidth = isMonth ? `${140 + n * 44}px` : '';
 
     // Build the row list: a pool-header row, a "Pending Requests" row (still-
     // unconfirmed bookings for that pool have no unit yet, so they get their
@@ -306,6 +464,18 @@
     const poolLaneInfo = new Map();
     pendingByPool.forEach((list, poolId) => poolLaneInfo.set(poolId, assignLanes(list)));
 
+    // Same lane idea inside each unit: dogs from one family sharing a kennel
+    // (Unit.maxDogs > 1) get stacked rows so both bars stay visible. Lanes
+    // use the dates the bar is actually drawn with (see displayDates).
+    const bookingsByUnit = new Map();
+    bookings.forEach((b) => {
+      if (!b.unit?.id) return;
+      if (!bookingsByUnit.has(b.unit.id)) bookingsByUnit.set(b.unit.id, []);
+      bookingsByUnit.get(b.unit.id).push({ id: b.id, ...displayDates(b) });
+    });
+    const unitLaneInfo = new Map();
+    bookingsByUnit.forEach((list, unitId) => unitLaneInfo.set(unitId, assignLanes(list)));
+
     const rows = [];
     pools.forEach((pool) => {
       if (!pool.units.length) return;
@@ -314,13 +484,18 @@
       for (let lane = 0; lane < laneCount; lane++) {
         rows.push({ type: 'pending', poolId: pool.id, lane });
       }
-      pool.units.forEach((unit) => rows.push({ type: 'unit', id: unit.id, name: unit.name }));
+      pool.units.forEach((unit) => {
+        const unitLanes = Math.max(1, unitLaneInfo.get(unit.id)?.laneCount || 0);
+        for (let lane = 0; lane < unitLanes; lane++) {
+          rows.push({ type: 'unit', id: unit.id, name: unit.name, maxDogs: unit.maxDogs ?? 1, imageUrl: unit.imageUrl, lane, laneCount: unitLanes });
+        }
+      });
     });
 
     const unitRowIndex = new Map();
     const pendingRowIndex = new Map();
     rows.forEach((row, i) => {
-      if (row.type === 'unit') unitRowIndex.set(row.id, i + 2); // +2: header row is 1
+      if (row.type === 'unit') unitRowIndex.set(`${row.id}:${row.lane}`, i + 2); // +2: header row is 1
       if (row.type === 'pending') pendingRowIndex.set(`${row.poolId}:${row.lane}`, i + 2);
     });
 
@@ -329,27 +504,39 @@
     // Header row (dates)
     cells.push(`<div class="cal-cell cal-header" style="grid-column:1; grid-row:1"></div>`);
     days.forEach((d, i) => {
-      cells.push(`<div class="cal-cell cal-header" style="grid-column:${i + 2}; grid-row:1">${formatDayLabel(d)}</div>`);
+      if (isMonth) {
+        const outside = isOutsideShownMonth(d) ? ' outside-month' : '';
+        cells.push(`<div class="cal-cell cal-header month-day${outside}" style="grid-column:${i + 2}; grid-row:1" title="${escapeHtml(formatTooltipDate(d))}">${d.getUTCDate()}</div>`);
+      } else {
+        cells.push(`<div class="cal-cell cal-header" style="grid-column:${i + 2}; grid-row:1">${formatDayLabel(d)}</div>`);
+      }
     });
+    const dayCellClass = (c) => (isOutsideShownMonth(days[c]) ? 'cal-day-cell outside-month' : 'cal-day-cell');
 
     // Row labels + background day cells
     rows.forEach((row, i) => {
       const gridRow = i + 2;
       if (row.type === 'pool') {
-        cells.push(`<div class="cal-pool-header" style="grid-column:1/-1; grid-row:${gridRow}">${row.name}</div>`);
+        cells.push(`<div class="cal-pool-header" style="grid-column:1/-1; grid-row:${gridRow}">${escapeHtml(row.name)}</div>`);
       } else if (row.type === 'pending') {
         // Only label the first lane row so "Pending Requests" doesn't repeat once per lane.
         const label = row.lane === 0 ? 'Pending Requests' : '';
         cells.push(`<div class="cal-unit-label pending-label" style="grid-column:1; grid-row:${gridRow}">${label}</div>`);
         for (let c = 0; c < n; c++) {
-          cells.push(`<div class="cal-day-cell" style="grid-column:${c + 2}; grid-row:${gridRow}"></div>`);
+          cells.push(`<div class="${dayCellClass(c)}" style="grid-column:${c + 2}; grid-row:${gridRow}"></div>`);
         }
       } else {
-        cells.push(`<div class="cal-unit-label" style="grid-column:1; grid-row:${gridRow}">${row.name}</div>`);
+        // One label spanning all of this unit's lanes, so a shared kennel
+        // still reads as one kennel.
+        if (row.lane === 0) {
+          const capacityNote = row.maxDogs > 1 ? ` <span class="unit-capacity">holds ${row.maxDogs}</span>` : '';
+          cells.push(`<div class="cal-unit-label" style="grid-column:1; grid-row:${gridRow} / span ${row.laneCount}">${unitThumbnailHtml(row.imageUrl)}${escapeHtml(row.name)}${capacityNote}</div>`);
+        }
+        const unitId = escapeHtml(row.id);
         for (let c = 0; c < n; c++) {
           cells.push(`
-            <div class="cal-day-cell" data-unit-id="${row.id}" style="grid-column:${c + 2}; grid-row:${gridRow}"
-                 ondragover="onDayCellDragOver(event)" ondragleave="onDayCellDragLeave(event)" ondrop="onDayCellDrop(event, '${row.id}')"></div>
+            <div class="${dayCellClass(c)}" data-unit-id="${unitId}" style="grid-column:${c + 2}; grid-row:${gridRow}"
+                 ondragover="onDayCellDragOver(event)" ondragleave="onDayCellDragLeave(event)" ondrop="onDayCellDrop(event, '${unitId}')"></div>
           `);
         }
       }
@@ -359,48 +546,41 @@
     const rangeStart = days[0];
     const rangeLast = days[days.length - 1];
     bookings.forEach((b) => {
-      const gridRow = unitRowIndex.get(b.unit?.id);
+      const lane = unitLaneInfo.get(b.unit?.id)?.laneAssignment.get(b.id) ?? 0;
+      const gridRow = unitRowIndex.get(`${b.unit?.id}:${lane}`);
       if (!gridRow) return;
 
-      // Completed stays show when the dog was actually here, not what was booked.
       const isCompleted = b.status === 'COMPLETED';
-      const bStart = new Date((isCompleted && b.actualStartDate) || b.startDate);
-      const bEnd = new Date((isCompleted && b.actualEndDate) || b.endDate);
+      const { startDate: bStart, endDate: bEnd } = displayDates(b);
       const clippedStart = bStart < rangeStart ? rangeStart : bStart;
       const clippedEnd = bEnd > rangeLast ? rangeLast : bEnd;
       if (clippedStart > clippedEnd) return;
 
       const colStart = daysBetween(rangeStart, clippedStart) + 2;
       const colEnd = daysBetween(rangeStart, clippedEnd) + 3;
-      const dogName = b.dog?.name || 'Unknown dog';
       const statusClass = b.status === 'ACTIVE' ? 'active-status' : isCompleted ? 'completed-status' : '';
-      const timesNote = b.dropOffTime && b.pickUpTime ? ` — drop-off ${formatTime(b.dropOffTime)}, pick-up ${formatTime(b.pickUpTime)}` : '';
       // Only flagged before Check In — past that point its amount either got
       // paid or already got folded into the balance invoice at Check In/Out
       // (see routes/bookings.js's sendRemainderInvoice), so it's no longer
       // something staff need to chase.
       const depositUnpaid = b.status === 'CONFIRMED' && b.deposit?.required && !b.deposit?.paid;
       const depositClass = depositUnpaid ? 'deposit-unpaid' : '';
-      const depositNote = depositUnpaid ? ' — ⚠️ deposit unpaid' : '';
 
       // Completed stays are history — the server rejects moving them, and the
       // requests queue has nothing left to act on, so they're display-only.
       if (isCompleted) {
         cells.push(`
           <div class="cal-booking ${statusClass}" style="grid-column:${colStart}/${colEnd}; grid-row:${gridRow}"
-               title="${dogName} — ${SERVICE_LABELS[b.serviceType] || b.serviceType}${timesNote} — completed">
-            ✓ ${dogName}
-          </div>
+               title="${barTooltip(b, '')}">${barLabelHtml(b, '✓ ')}</div>
         `);
         return;
       }
 
+      const bookingId = escapeHtml(b.id);
       cells.push(`
-        <div class="cal-booking ${statusClass} ${depositClass}" draggable="true" data-booking-id="${b.id}"
-             ondragstart="onBookingDragStart(event, '${b.id}')" ondragend="onBookingDragEnd(event)" onclick="goToBooking('${b.id}')"
-             style="grid-column:${colStart}/${colEnd}; grid-row:${gridRow}" title="${dogName} — ${SERVICE_LABELS[b.serviceType] || b.serviceType}${timesNote}${depositNote} — click to check in/out, drag to move to a different unit">
-          ${depositUnpaid ? '⚠️ ' : ''}${dogName}
-        </div>
+        <div class="cal-booking ${statusClass} ${depositClass}" draggable="true" data-booking-id="${bookingId}"
+             ondragstart="onBookingDragStart(event, '${bookingId}')" ondragend="onBookingDragEnd(event)" onclick="openBookingPreview('${bookingId}')"
+             style="grid-column:${colStart}/${colEnd}; grid-row:${gridRow}" title="${barTooltip(b, 'Click for details, to edit or to check in/out · drag to move to a different unit')}">${barLabelHtml(b, depositUnpaid ? '⚠️ ' : '')}</div>
       `);
     });
 
@@ -419,17 +599,13 @@
 
       const colStart = daysBetween(rangeStart, clippedStart) + 2;
       const colEnd = daysBetween(rangeStart, clippedEnd) + 3;
-      const dogName = b.dog?.name || 'Unknown dog';
-      const timesNote = b.dropOffTime && b.pickUpTime ? ` — drop-off ${formatTime(b.dropOffTime)}, pick-up ${formatTime(b.pickUpTime)}` : '';
-
       cells.push(`
-        <div class="cal-booking pending-status" onclick="goToBooking('${b.id}')" style="grid-column:${colStart}/${colEnd}; grid-row:${gridRow}" title="${dogName} — ${SERVICE_LABELS[b.serviceType] || b.serviceType}${timesNote} — requested, not yet confirmed. Click to review.">
-          ${dogName}
-        </div>
+        <div class="cal-booking pending-status" onclick="openBookingPreview('${escapeHtml(b.id)}')" style="grid-column:${colStart}/${colEnd}; grid-row:${gridRow}" title="${barTooltip(b, 'Click for details or to edit')}">${barLabelHtml(b, '')}</div>
       `);
     });
 
     grid.innerHTML = cells.join('');
+    fitBarLabels();
   }
 
   // Drag a booking bar onto a different unit row to move that dog to a
@@ -455,6 +631,65 @@
 
   // Jumps to this booking in the staff queue (requests.html) — much faster
   // than scrolling through the whole list to find it for check-in/out.
+  // Clicking a pending, confirmed or checked-in bar opens a small popup with
+  // the booking's details and Edit / Open in Bookings / Close, instead of
+  // leaving the calendar straight away. Completed bars aren't clickable.
+  const bookingsById = new Map();
+  let settingsClient = null;
+
+  // The kennel list in the edit form comes from settings; loaded once, the
+  // first time it's needed, and reused after that.
+  let settingsPromise = null;
+  function loadSettings() {
+    if (!settingsPromise) {
+      settingsPromise = fetch(API('/api/settings'))
+        .then((res) => res.json())
+        .then(({ client }) => { settingsClient = client; return client; })
+        .catch(() => { settingsPromise = null; return null; });
+    }
+    return settingsPromise;
+  }
+
+  function formatShortDate(value) {
+    return new Date(value).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  }
+
+  function openBookingPreview(bookingId) {
+    if (justDragged) return; // finishing a drag must not open the popup
+    const b = bookingsById.get(bookingId);
+    if (!b || b.status === 'COMPLETED') return;
+
+    const isPending = b.status === 'REQUESTED';
+    const statusLabel = isPending ? 'Requested — not confirmed yet' : b.status === 'ACTIVE' ? 'Checked in' : 'Confirmed';
+    const times = b.dropOffTime && b.pickUpTime ? ` · ${formatTime(b.dropOffTime)} – ${formatTime(b.pickUpTime)}` : '';
+    const ownerLine = [b.owner?.name, b.owner?.phone].filter(Boolean).join(' · ');
+    const popup = openBookingPopup(`
+      <h3 style="font-size:17px; font-weight:700; margin:0 24px 4px 0;">${escapeHtml(b.dog?.name || 'Unknown dog')}</h3>
+      <div style="color:#666; font-size:13px; margin-bottom:14px;">${escapeHtml(statusLabel)} · ${escapeHtml(SERVICE_LABELS[b.serviceType] || b.serviceType)}</div>
+      <div style="display:grid; gap:8px; font-size:13px;">
+        <div><strong>Owner:</strong> ${escapeHtml(ownerLine || 'Unknown owner')}</div>
+        <div><strong>Dates:</strong> ${escapeHtml(formatShortDate(b.startDate))} – ${escapeHtml(formatShortDate(b.endDate))}${escapeHtml(times)}</div>
+        <div><strong>Kennel:</strong> ${escapeHtml(b.unit?.name || 'Not assigned yet')}</div>
+      </div>
+      <div class="be-popup-actions">
+        <button type="button" data-action="close">Close</button>
+        <button type="button" data-action="open">${isPending ? 'Review in Bookings' : 'Open in Bookings'}</button>
+        <button type="button" class="be-primary" data-action="edit">Edit</button>
+      </div>
+    `);
+    popup.root.querySelector('[data-action="close"]').addEventListener('click', popup.close);
+    popup.root.querySelector('[data-action="open"]').addEventListener('click', () => goToBooking(b.id));
+    popup.root.querySelector('[data-action="edit"]').addEventListener('click', async () => {
+      const client = await loadSettings();
+      if (!client) {
+        alert('Could not load kennel settings. Please try again.');
+        return;
+      }
+      popup.close();
+      openBookingEdit({ booking: b, settingsClient: client, mode: 'popup', onSaved: loadCalendar, api: API });
+    });
+  }
+
   function goToBooking(bookingId) {
     if (justDragged) return;
     window.location.href = `requests.html?location_id=${encodeURIComponent(locationId)}&highlight=${encodeURIComponent(bookingId)}`;
@@ -492,6 +727,7 @@
   const SERVICE_LABELS = { BOARDING: 'Boarding', DAY_CARE: 'Day Care', DAY_TRAINING: 'Board and Train' };
 
   setViewMode('week');
+  loadSettings();
 </script>
 </body>
 </html>

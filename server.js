@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import settingsRouter from './routes/settings.js';
 import bookingsRouter from './routes/bookings.js';
+import { whiteLabel } from './lib/white-label.js';
 
 const app = express();
 app.use(express.json());
@@ -17,7 +18,8 @@ app.use('/api/bookings', bookingsRouter);
 // the response status; anything else defaults to 500.
 app.use((err, req, res, next) => {
   console.error(err);
-  res.status(err.statusCode || 500).json({ error: err.message || 'Internal server error' });
+  // Logged as-is above for debugging; what staff see is white-labelled.
+  res.status(err.statusCode || 500).json({ error: whiteLabel(err.message || 'Internal server error') });
 });
 
 app.listen(PORT, () => {

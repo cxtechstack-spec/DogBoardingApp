@@ -136,6 +136,17 @@
 
     .addon-row:last-child { border-bottom: none; }
 
+    .addon-row .unit-thumb {
+      width: 40px;
+      height: 40px;
+      border-radius: 6px;
+      object-fit: cover;
+      flex: none;
+      background: #f0f0f0;
+      border: 1px solid #e0e0e0;
+    }
+    .addon-row .unit-thumb.empty { display: inline-block; }
+
     .addon-row span { flex: 1; font-size: 13px; }
     .addon-row .addon-meta { color: #666; font-size: 12px; }
 
@@ -197,9 +208,9 @@
 <div class="card">
   <h2>Dog Intake / Vaccine Forms</h2>
   <p style="color:#666; font-size:12px; margin-bottom:12px;">
-    Paste the links to your own GHL Forms here. When set, the booking form sends dog owners to these instead of
+    Paste the links to your own CX Forms here. When set, the booking form sends dog owners to these instead of
     collecting the info itself — for a brand-new dog, or an existing dog whose vaccine records are missing or
-    expired — and won't let them continue until your Workflow has created/updated the dog's GHL record. Leave
+    expired — and won't let them continue until your Workflow has created/updated the dog's CX record. Leave
     either blank to turn that gate off (booking proceeds without requiring it).
   </p>
   <div class="field-row full">
@@ -243,7 +254,7 @@
 <div class="card">
   <h2>Balance Auto-Charge</h2>
   <p style="color:#666; font-size:12px; margin-bottom:12px;">
-    Paste your GHL Workflow's webhook URL here (Inbound Webhook trigger → Stripe One-Time Charge action, with
+    Paste your CX Workflow's webhook URL here (Inbound Webhook trigger → Stripe One-Time Charge action, with
     Customer ID and Amount both mapped dynamically from the webhook payload). When set, Check Out sends the
     final balance here to charge it automatically — no card click needed from you or the client. An invoice is
     still created either way as your own record. Leave blank to just email the balance invoice as before.
@@ -251,7 +262,7 @@
   <div class="field-row full">
     <div>
       <label class="field-label">Webhook URL</label>
-      <input type="text" id="balance-auto-charge-url" placeholder="https://services.leadconnectorhq.com/hooks/...">
+      <input type="text" id="balance-auto-charge-url" placeholder="https://…/hooks/… (from your CX Workflow)">
     </div>
   </div>
   <button class="save-btn" onclick="saveBalanceAutoCharge()">Save</button>
@@ -262,7 +273,7 @@
 <div class="card">
   <h2>Booking Denial Notification</h2>
   <p style="color:#666; font-size:12px; margin-bottom:12px;">
-    Paste your GHL Workflow's webhook URL here (Inbound Webhook trigger → Find Contact by Contact ID → Send
+    Paste your CX Workflow's webhook URL here (Inbound Webhook trigger → Find Contact by Contact ID → Send
     Email + Send SMS, using the dog name / service / dates / denial reason as dynamic values from the webhook
     payload). When set, denying a request notifies the client through your own workflow — lets you use both
     channels and track delivery on your end. Leave blank to just send a plain text instead.
@@ -270,18 +281,18 @@
   <div class="field-row full">
     <div>
       <label class="field-label">Webhook URL</label>
-      <input type="text" id="denial-notification-url" placeholder="https://services.leadconnectorhq.com/hooks/...">
+      <input type="text" id="denial-notification-url" placeholder="https://…/hooks/… (from your CX Workflow)">
     </div>
   </div>
   <button class="save-btn" onclick="saveDenialNotification()">Save</button>
   <span class="save-status" id="status-denial-notification"></span>
 </div>
 
-<!-- GHL CONNECTION -->
+<!-- CX (ConnectXperts) CONNECTION -->
 <div class="card">
-  <h2>GHL Connection</h2>
+  <h2>ConnectXperts (CX) Connection</h2>
   <p style="color:#666; font-size:12px; margin-bottom:12px;">
-    Paste this business's own GHL Private Integration Token so this app can read/write their contacts, dog
+    Paste this business's own CX Private Integration Token so this app can read/write their contacts, dog
     records, and invoices. Required before anything else on this page will actually work.
   </p>
   <div class="field-row full">
@@ -331,11 +342,11 @@
 <div class="card">
   <h2>Dog Object Mapping</h2>
   <p style="color:#666; font-size:12px; margin-bottom:12px;">
-    Tell us which of your GHL custom object holds dog records, and which fields on it are the name, breed,
+    Tell us which of your CX custom objects holds dog records, and which fields on it are the name, breed,
     notes, feeding instructions, behavioral notes, and vaccine expiration dates. Every business's object is
-    set up differently, so this is pulled live from your own GHL account rather than guessed.
+    set up differently, so this is pulled live from your own CX account rather than guessed.
   </p>
-  <button class="save-btn" onclick="loadDogObjectTypes()">Load My GHL Objects</button>
+  <button class="save-btn" onclick="loadDogObjectTypes()">Load My CX Objects</button>
   <span class="save-status" id="status-dog-objects-load"></span>
 
   <div id="dog-object-type-row" class="field-row full" style="margin-top:12px; display:none;">
@@ -372,10 +383,24 @@
         <select id="dog-field-behavioral"></select>
       </div>
     </div>
-    <div class="field-row full">
+    <div class="field-row">
       <div>
         <label class="field-label">Medications Field</label>
         <select id="dog-field-meds"></select>
+      </div>
+      <div>
+        <label class="field-label">Allergies Field</label>
+        <select id="dog-field-allergies"></select>
+      </div>
+    </div>
+    <div class="field-row">
+      <div>
+        <label class="field-label">Vet Name Field</label>
+        <select id="dog-field-vet-name"></select>
+      </div>
+      <div>
+        <label class="field-label">Vet Phone Field</label>
+        <select id="dog-field-vet-phone"></select>
       </div>
     </div>
     <div style="margin-bottom:12px">
@@ -818,12 +843,18 @@
     const feedingSelect = document.getElementById('dog-field-feeding');
     const behavioralSelect = document.getElementById('dog-field-behavioral');
     const medsSelect = document.getElementById('dog-field-meds');
+    const vetNameSelect = document.getElementById('dog-field-vet-name');
+    const vetPhoneSelect = document.getElementById('dog-field-vet-phone');
+    const allergiesSelect = document.getElementById('dog-field-allergies');
     nameSelect.innerHTML = options;
     breedSelect.innerHTML = options;
     notesSelect.innerHTML = options;
     feedingSelect.innerHTML = options;
     behavioralSelect.innerHTML = options;
     medsSelect.innerHTML = options;
+    vetNameSelect.innerHTML = options;
+    vetPhoneSelect.innerHTML = options;
+    allergiesSelect.innerHTML = options;
 
     const savedVaccineKeys = mapping ? JSON.parse(mapping.dogVaccineFieldKeys || '[]') : [];
     const vaccineContainer = document.getElementById('dog-field-vaccines');
@@ -845,6 +876,9 @@
       feedingSelect.value = mapping.dogFeedingFieldKey || '';
       behavioralSelect.value = mapping.dogBehavioralFieldKey || '';
       medsSelect.value = mapping.dogMedsFieldKey || '';
+      vetNameSelect.value = mapping.dogVetNameFieldKey || '';
+      vetPhoneSelect.value = mapping.dogVetPhoneFieldKey || '';
+      allergiesSelect.value = mapping.dogAllergiesFieldKey || '';
     }
   }
 
@@ -857,6 +891,9 @@
     const dogFeedingFieldKey = document.getElementById('dog-field-feeding').value;
     const dogBehavioralFieldKey = document.getElementById('dog-field-behavioral').value;
     const dogMedsFieldKey = document.getElementById('dog-field-meds').value;
+    const dogVetNameFieldKey = document.getElementById('dog-field-vet-name').value;
+    const dogVetPhoneFieldKey = document.getElementById('dog-field-vet-phone').value;
+    const dogAllergiesFieldKey = document.getElementById('dog-field-allergies').value;
     const dogVaccineFieldKeys = Array.from(document.querySelectorAll('#dog-field-vaccines .day-chip.active'))
       .map(c => c.dataset.fieldKey);
 
@@ -871,7 +908,8 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         dogObjectKey, dogNameFieldKey, dogBreedFieldKey, dogNotesFieldKey,
-        dogFeedingFieldKey, dogBehavioralFieldKey, dogMedsFieldKey, dogVaccineFieldKeys,
+        dogFeedingFieldKey, dogBehavioralFieldKey, dogMedsFieldKey,
+        dogVetNameFieldKey, dogVetPhoneFieldKey, dogAllergiesFieldKey, dogVaccineFieldKeys,
       }),
     });
 
@@ -1164,22 +1202,101 @@
     }
     list.innerHTML = units.map(u => `
       <div class="addon-row">
-        <input type="text" value="${u.name}" style="flex:1; font-size:13px;" onchange="updateUnitName('${u.id}', this.value)">
-        <span class="addon-meta">${u.poolName}</span>
-        <button class="icon-btn danger" onclick="deleteUnit('${u.id}')">Remove</button>
+        <input type="text" value="${escapeHtml(u.name)}" style="flex:1; font-size:13px;" onchange="updateUnit('${escapeHtml(u.id)}', { name: this.value })">
+        <label class="addon-meta" style="display:flex; align-items:center; gap:4px; white-space:nowrap;"
+               title="How many dogs from the same family can share this unit at once">
+          Holds
+          <input type="number" min="1" max="10" step="1" value="${u.maxDogs ?? 1}" style="width:56px; font-size:13px;"
+                 onchange="updateUnit('${escapeHtml(u.id)}', { maxDogs: parseInt(this.value, 10) })">
+          dog(s)
+        </label>
+        <span class="addon-meta">${escapeHtml(u.poolName)}</span>
+        <button class="icon-btn danger" onclick="deleteUnit('${escapeHtml(u.id)}')">Remove</button>
+      </div>
+      <div class="addon-row" style="padding-top:0;">
+        ${unitThumbnailHtml(u.imageUrl, 'unit-thumb')}
+        <input type="url" value="${escapeHtml(u.imageUrl || '')}" placeholder="Image URL (https://…)" style="flex:1; font-size:13px;"
+               onchange="updateUnit('${escapeHtml(u.id)}', { imageUrl: this.value })">
+        <label class="icon-btn" style="cursor:pointer; white-space:nowrap;" title="Upload a photo to your CX Media Library">
+          Upload photo
+          <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" style="display:none;"
+                 onchange="uploadUnitImage('${escapeHtml(u.id)}', this)">
+        </label>
+        <span class="addon-meta" id="unit-upload-status-${escapeHtml(u.id)}" style="flex:none;"></span>
       </div>
     `).join('');
   }
 
-  async function updateUnitName(id, name) {
-    await fetch(API(`/api/settings/units/${id}`), {
+  // Only https links ever become an <img>; the server rejects anything else,
+  // and this keeps a stray bad value from loading here either way. A broken
+  // link just hides its thumbnail instead of showing a broken-image icon.
+  function unitThumbnailHtml(imageUrl, className) {
+    if (!imageUrl || !String(imageUrl).startsWith('https://')) {
+      return `<span class="${className} empty" title="No photo"></span>`;
+    }
+    return `<img class="${className}" src="${escapeHtml(imageUrl)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">`;
+  }
+
+  // Unit and pool names are typed by staff, so they're escaped before going
+  // into innerHTML.
+  function escapeHtml(text) {
+    return String(text ?? '').replace(/[&<>"']/g, (char) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    })[char]);
+  }
+
+  const UNIT_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+  const UNIT_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+
+  // Sends the picked file as-is (no form encoding) — see
+  // POST /api/settings/units/:id/image, which puts it in this business's
+  // GHL Media Library and saves the link on the unit.
+  async function uploadUnitImage(id, input) {
+    const file = input.files[0];
+    input.value = '';
+    if (!file) return;
+    if (!UNIT_IMAGE_TYPES.includes(file.type)) {
+      alert('Choose a JPG, PNG, WebP or GIF image.');
+      return;
+    }
+    if (file.size > UNIT_IMAGE_MAX_BYTES) {
+      alert('That photo is over 10 MB. Choose a smaller one.');
+      return;
+    }
+
+    const status = document.getElementById(`unit-upload-status-${id}`);
+    if (status) status.textContent = 'Uploading…';
+    const res = await fetch(API(`/api/settings/units/${encodeURIComponent(id)}/image`), {
+      method: 'POST',
+      headers: { 'Content-Type': file.type },
+      body: file,
+    });
+    if (!res.ok) {
+      const { error } = await res.json().catch(() => ({}));
+      if (status) status.textContent = '';
+      alert(error || 'Could not upload this photo.');
+      return;
+    }
+
+    const settingsRes = await fetch(API('/api/settings'));
+    const { client } = await settingsRes.json();
+    renderUnits(client.capacityPools);
+  }
+
+  async function updateUnit(id, changes) {
+    const res = await fetch(API(`/api/settings/units/${id}`), {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(changes),
     });
+    if (!res.ok) {
+      const { error } = await res.json().catch(() => ({}));
+      alert(error || 'Could not save this unit.');
+    }
 
-    const res = await fetch(API('/api/settings'));
-    const { client } = await res.json();
+    // Re-render from the server either way, so a rejected value snaps back.
+    const settingsRes = await fetch(API('/api/settings'));
+    const { client } = await settingsRes.json();
     renderUnits(client.capacityPools);
   }
 

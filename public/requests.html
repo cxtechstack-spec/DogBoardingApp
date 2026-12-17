@@ -161,6 +161,19 @@
     .cancel-form .action-group { justify-content: flex-end; }
 
     .card.cancelled { opacity: 0.85; }
+
+    .badge.family { background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; }
+
+    /* Dogs requested together as one family, shown as one block. */
+    .family-group {
+      border: 2px solid #c7d2fe;
+      border-radius: 10px;
+      padding: 12px 12px 0;
+      margin-bottom: 16px;
+      background: #f8f9ff;
+    }
+    .family-group-header { font-size: 13px; font-weight: 600; color: #4338ca; margin-bottom: 10px; }
+    .family-group-header .hint { font-weight: 400; color: #666; }
   </style>
 </head>
 <body>
@@ -182,11 +195,17 @@
   <p class="empty-state">Loading…</p>
 </div>
 
+<h2 class="section-title">Completed – Recent</h2>
+<div id="completed-list">
+  <p class="empty-state">Loading…</p>
+</div>
+
 <h2 class="section-title">Cancelled — Most Recent 50</h2>
 <div id="cancelled-list">
   <p class="empty-state">Loading…</p>
 </div>
 
+<script src="booking-edit.js"></script>
 <script>
   const params = new URLSearchParams(window.location.search);
   const locationId = params.get('location_id') || params.get('locationId') || 'dev-test';
@@ -198,12 +217,35 @@
 
   let settingsClient = null;
 
-  // Units available for a given service, via that service's capacity pool.
+  // Units available for a given service, grouped by pool: the service's own
+  // pool first, then its fallback pool (if any), so staff can pick between
+  // e.g. Inside and Outside kennels. PUT /:id/confirm accepts either.
   function unitsForServiceType(serviceType) {
     const service = settingsClient?.services.find((s) => s.serviceType === serviceType);
     if (!service) return [];
     const pool = settingsClient.capacityPools.find((p) => p.id === service.capacityPoolId);
-    return pool?.units ?? [];
+    if (!pool) return [];
+    const groups = [{ poolName: pool.name, units: pool.units ?? [] }];
+    const fallbackPool = pool.fallbackPoolId
+      ? settingsClient.capacityPools.find((p) => p.id === pool.fallbackPoolId)
+      : null;
+    if (fallbackPool && fallbackPool.id !== pool.id) {
+      groups.push({ poolName: fallbackPool.name, units: fallbackPool.units ?? [] });
+    }
+    return groups.filter((group) => group.units.length);
+  }
+
+  function unitOptionsHtml(groups) {
+    if (!groups.length) return '<option value="">No units configured</option>';
+    const optionsFor = (units) => units
+      .map((u) => `<option value="${escapeHtml(u.id)}">${escapeHtml(u.name)}</option>`)
+      .join('');
+    // A lone pool keeps the plain list it always had — headings only help
+    // once there's a second pool to tell apart.
+    if (groups.length === 1) return optionsFor(groups[0].units);
+    return groups
+      .map((group) => `<optgroup label="${escapeHtml(group.poolName)}">${optionsFor(group.units)}</optgroup>`)
+      .join('');
   }
 
   // These are pure calendar dates (no time-of-day meaning) stored as UTC midnight —
@@ -291,6 +333,7 @@
             <div class="sub">${ownerName}${ownerContact ? ` · ${ownerContact}` : ''}</div>
           </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+            ${b.groupId ? '<span class="badge family">Family booking</span>' : ''}
             ${isCancelled ? '' : vaccineBadge(b.vaccine)}
             ${showDepositBadge ? depositBadge(b.deposit) : ''}
           </div>
@@ -338,10 +381,7 @@
   }
 
   function requestActionsHtml(b) {
-    const units = unitsForServiceType(b.serviceType);
-    const unitOptions = units.length
-      ? units.map((u) => `<option value="${u.id}">${u.name}</option>`).join('')
-      : '<option value="">No units configured</option>';
+    const unitOptions = unitOptionsHtml(unitsForServiceType(b.serviceType));
 
     return `
       <div class="actions">
@@ -354,7 +394,36 @@
           <button class="deny-btn" onclick="denyBooking('${b.id}')">Deny</button>
         </div>
       </div>
+      <div class="actions single" style="margin-top:10px;">${editButtonHtml(b)}</div>
+      ${editFormContainerHtml(b)}
     `;
+  }
+
+  const LINK_BUTTON_STYLE = 'text-decoration:none; display:inline-flex; align-items:center; padding:8px 14px; border:1px solid #d0d0d0; border-radius:6px; font-size:13px; font-weight:500; color:#444; background:#fff;';
+
+  function editButtonHtml(b) {
+    return `<button type="button" style="${LINK_BUTTON_STYLE}" onclick="toggleEditForm('${escapeHtml(b.id)}')">Edit</button>`;
+  }
+
+  function editFormContainerHtml(b) {
+    return `<div id="edit-form-${escapeHtml(b.id)}"></div>`;
+  }
+
+  // Bookings as last loaded, by id, so Edit can prefill from the same
+  // enriched object the card was drawn from.
+  const bookingsById = new Map();
+
+  // Opens/closes the shared edit form (public/booking-edit.js) on this card,
+  // the same way Cancel Booking toggles its form.
+  function toggleEditForm(id) {
+    const container = document.getElementById(`edit-form-${id}`);
+    const booking = bookingsById.get(id);
+    if (!container || !booking) return;
+    if (container.innerHTML.trim()) {
+      container.innerHTML = '';
+      return;
+    }
+    openBookingEdit({ booking, settingsClient, container, mode: 'inline', onSaved: loadAll, api: API });
   }
 
   function kennelCardUrl(bookingId) {
@@ -373,6 +442,7 @@
     return `
       <div class="actions single">
         <a href="${kennelCardUrl(b.id)}" target="_blank" style="text-decoration:none; display:inline-flex; align-items:center; padding:8px 14px; border:1px solid #d0d0d0; border-radius:6px; font-size:13px; font-weight:500; color:#444; background:#fff;">Print Kennel Card</a>
+        ${editButtonHtml(b)}
         <div class="action-group">
           <input type="date" id="checkin-date-${b.id}" value="${todayLocal}" max="${todayLocal}" title="Actual drop-off date">
           <input type="time" id="checkin-time-${b.id}" value="${b.dropOffTime || nowLocal}" title="Actual drop-off time">
@@ -381,6 +451,7 @@
         <button class="deny-btn" onclick="toggleCancelForm('${b.id}')">Cancel Booking</button>
       </div>
       ${cancelFormHtml(b)}
+      ${editFormContainerHtml(b)}
     `;
   }
 
@@ -402,7 +473,7 @@
             ${outcomeOptions}
           </select>
         </label>
-        <p class="hint">This only records your decision. Issue any refund in HighLevel. Unpaid invoices are voided automatically, and the client is not notified.</p>
+        <p class="hint">This only records your decision. Issue any refund in CX. Unpaid invoices are voided automatically, and the client is not notified.</p>
         <div class="action-group">
           <button onclick="toggleCancelForm('${b.id}')" style="background:#fff; border:1px solid #d0d0d0; color:#444;">Keep Booking</button>
           <button class="deny-btn" onclick="cancelBooking(event, '${b.id}')">Confirm Cancellation</button>
@@ -444,6 +515,7 @@
     return `
       <div class="actions single">
         <a href="${kennelCardUrl(b.id)}" target="_blank" style="text-decoration:none; display:inline-flex; align-items:center; padding:8px 14px; border:1px solid #d0d0d0; border-radius:6px; font-size:13px; font-weight:500; color:#444; background:#fff;">Print Kennel Card</a>
+        ${editButtonHtml(b)}
         <div class="action-group">
           <input type="date" id="checkout-date-${b.id}" value="${todayLocal}" max="${todayLocal}" title="Actual pick-up date">
           <input type="time" id="checkout-time-${b.id}" value="${b.pickUpTime || nowLocal}" title="Actual pick-up time">
@@ -452,6 +524,17 @@
         <button class="deny-btn" onclick="toggleCancelForm('${b.id}')">Cancel Booking</button>
       </div>
       ${cancelFormHtml(b)}
+      ${editFormContainerHtml(b)}
+    `;
+  }
+
+  function completedActionsHtml(b) {
+    const pickedUp = b.actualEndDate ? formatDate(b.actualEndDate) : 'Unknown';
+    return `
+      <div class="actions single" style="align-items:center;">
+        <span class="field-value" style="margin-right:auto; color:#666;">Checked out ${pickedUp}</span>
+        <button class="deny-btn" onclick="undoCheckOut(event, '${b.id}')">Undo Check Out</button>
+      </div>
     `;
   }
 
@@ -464,13 +547,51 @@
       return;
     }
     const { bookings } = await res.json();
+    bookings.forEach((b) => bookingsById.set(b.id, b));
 
     if (!bookings.length) {
       list.innerHTML = `<p class="empty-state">${emptyText}</p>`;
       return;
     }
 
+    // Requests from one family sit together in one block, in the order the
+    // family first appears, so staff review the household as a unit.
+    if (status === 'REQUESTED') {
+      list.innerHTML = groupByFamily(bookings).map((group) => {
+        const cards = group.map((b) => bookingCardHtml(b, actionsFn(b))).join('');
+        if (!group[0].groupId) return cards;
+        const ownerName = escapeHtml(group[0].owner?.name || 'One owner');
+        return `
+          <div class="family-group">
+            <div class="family-group-header">
+              Family booking — ${ownerName}, ${group.length} dog${group.length > 1 ? 's' : ''}
+              <span class="hint">· One combined deposit invoice is sent when the first dog is confirmed.</span>
+            </div>
+            ${cards}
+          </div>
+        `;
+      }).join('');
+      return;
+    }
+
     list.innerHTML = bookings.map((b) => bookingCardHtml(b, actionsFn(b))).join('');
+  }
+
+  function groupByFamily(bookings) {
+    const groups = [];
+    const byGroupId = new Map();
+    for (const b of bookings) {
+      if (!b.groupId) {
+        groups.push([b]);
+      } else if (byGroupId.has(b.groupId)) {
+        byGroupId.get(b.groupId).push(b);
+      } else {
+        const group = [b];
+        byGroupId.set(b.groupId, group);
+        groups.push(group);
+      }
+    }
+    return groups;
   }
 
   async function loadAll() {
@@ -481,6 +602,7 @@
       loadSection('REQUESTED', 'requests-list', requestActionsHtml, 'No pending requests.'),
       loadSection('CONFIRMED', 'confirmed-list', confirmedActionsHtml, 'No confirmed bookings awaiting check-in.'),
       loadSection('ACTIVE', 'active-list', activeActionsHtml, 'No active stays awaiting check-out.'),
+      loadSection('COMPLETED', 'completed-list', completedActionsHtml, 'No recent check-outs.'),
       loadSection('CANCELLED', 'cancelled-list', cancelledDetailsHtml, 'No cancelled bookings.'),
     ]);
 
@@ -518,6 +640,10 @@
       alert(error);
       return;
     }
+    const { groupDepositSent, groupDepositTotal } = await res.json();
+    if (groupDepositSent) {
+      alert(`Confirmed. One combined deposit invoice for $${groupDepositTotal.toFixed(2)} was sent for the whole family. Confirming the other dogs won't send another.`);
+    }
     loadAll();
   }
 
@@ -533,6 +659,11 @@
       alert(error);
       return;
     }
+    const { warning, groupBalanceSent } = await res.json();
+    const notes = [];
+    if (warning) notes.push(warning);
+    if (groupBalanceSent) notes.push("The rest of the family was already done, so their combined balance invoice was sent.");
+    if (notes.length) alert(`Denied. ${notes.join(' ')}`);
     loadAll();
   }
 
@@ -559,9 +690,12 @@
       button.disabled = false;
       return;
     }
-    const { anyPaid, anyVoided } = await res.json();
-    if (anyPaid) {
-      alert(`Booking cancelled.${anyVoided ? ' Unpaid invoices were voided.' : ''} A payment was already made on this booking, so that invoice was left as-is — issue a refund in GHL if one is owed.`);
+    const { anyPaid, anyVoided, warning, groupBalanceSent } = await res.json();
+    if (warning || groupBalanceSent) {
+      const notes = [warning, groupBalanceSent ? "The rest of the family was already done, so their combined balance invoice was sent." : null];
+      alert(`Booking cancelled. ${notes.filter(Boolean).join(' ')}`);
+    } else if (anyPaid) {
+      alert(`Booking cancelled.${anyVoided ? ' Unpaid invoices were voided.' : ''} A payment was already made on this booking, so that invoice was left as-is — issue a refund in CX if one is owed.`);
     } else if (anyVoided) {
       alert('Booking cancelled and its unpaid invoices were voided.');
     }
@@ -590,11 +724,13 @@
     const body = await res.json();
     // remainder/autoChargeAttempted are only present when this business bills
     // at Check In (finalInvoiceTiming 'at_checkin') — see PUT .../check-in.
-    if ('remainder' in body) {
+    if (body.groupBalancePending) {
+      alert("Checked in. The family's combined balance invoice will be sent once every dog in the family is checked in.");
+    } else if ('remainder' in body) {
       if (body.remainder <= 0) {
         alert('Checked in. No balance due.');
       } else if (body.autoChargeAttempted) {
-        alert(`Checked in. A charge for $${body.remainder.toFixed(2)} was sent to be processed automatically — check GHL's Transactions to confirm it went through. A balance invoice was also sent as a backup.`);
+        alert(`Checked in. A charge for $${body.remainder.toFixed(2)} was sent to be processed automatically — check CX Transactions to confirm it went through. A balance invoice was also sent as a backup.`);
       } else {
         alert(`Checked in. A balance invoice for $${body.remainder.toFixed(2)} has been sent to the client.`);
       }
@@ -603,8 +739,13 @@
   }
 
   async function checkOutBooking(event, id) {
-    // Disabled immediately — same reasoning as checkInBooking above.
     const button = event.target;
+    // Asked before disabling, so cancelling leaves the button usable.
+    if (!confirm('Check out this dog? This will send the balance invoice.')) {
+      button.disabled = false;
+      return;
+    }
+    // Disabled immediately — same reasoning as checkInBooking above.
     button.disabled = true;
     const actualEndDate = document.getElementById(`checkout-date-${id}`).value;
     const pickUpTime = document.getElementById(`checkout-time-${id}`).value;
@@ -619,16 +760,44 @@
       button.disabled = false;
       return;
     }
-    const { remainder, autoChargeAttempted, invoicedAtCheckIn } = await res.json();
-    if (invoicedAtCheckIn) {
+    const { remainder, autoChargeAttempted, invoicedAtCheckIn, groupBalancePending, groupBalanceAlreadySent, groupDogCount } = await res.json();
+    if (groupBalancePending) {
+      alert("Checked out. The family's combined balance invoice will be sent when the last dog in the family is done.");
+    } else if (groupBalanceAlreadySent) {
+      alert("Checked out. The family's combined balance invoice was already sent.");
+    } else if (groupDogCount && remainder > 0 && autoChargeAttempted) {
+      alert(`Checked out. A charge for $${remainder.toFixed(2)} covering all ${groupDogCount} dogs was sent to be processed automatically — check CX Transactions to confirm it went through. A combined balance invoice was also sent as a backup.`);
+    } else if (groupDogCount && remainder > 0) {
+      alert(`Checked out. One combined balance invoice for $${remainder.toFixed(2)} covering all ${groupDogCount} dogs has been sent to the client.`);
+    } else if (invoicedAtCheckIn) {
       alert('Checked out. The balance invoice for this stay was already sent at Check In.');
     } else if (remainder <= 0) {
       alert('Checked out. No balance due.');
     } else if (autoChargeAttempted) {
-      alert(`Checked out. A charge for $${remainder.toFixed(2)} was sent to be processed automatically — check GHL's Transactions to confirm it went through. A balance invoice was also sent as a backup.`);
+      alert(`Checked out. A charge for $${remainder.toFixed(2)} was sent to be processed automatically — check CX Transactions to confirm it went through. A balance invoice was also sent as a backup.`);
     } else {
       alert(`Checked out. A balance invoice for $${remainder.toFixed(2)} has been sent to the client.`);
     }
+    loadAll();
+  }
+
+  async function undoCheckOut(event, id) {
+    if (!confirm('Undo this check-out? The dog moves back to Active, and an unpaid balance invoice from this check-out will be voided.')) return;
+    const button = event.target;
+    button.disabled = true;
+    const res = await fetch(API(`/api/bookings/${id}/undo-check-out`), { method: 'PUT' });
+    if (!res.ok) {
+      const { error } = await res.json().catch(() => ({}));
+      alert(error || 'Could not undo this check-out.');
+      button.disabled = false;
+      return;
+    }
+    const { remainderInvoiceVoided, depositInvoiceVoid, warning } = await res.json();
+    const messages = ['Check-out undone. The dog is back in Active.'];
+    if (remainderInvoiceVoided) messages.push('The unpaid balance invoice was voided.');
+    if (depositInvoiceVoid) messages.push('The original deposit invoice is void, so the next check-out will bill the full stay.');
+    if (warning) messages.push(warning);
+    alert(messages.join(' '));
     loadAll();
   }
 
