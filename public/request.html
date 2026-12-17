@@ -803,14 +803,14 @@
       <div class="addon-row">
         <span class="addon-name">${a.name}</span>
         <span class="addon-price">$${a.price.toFixed(2)}</span>
-        <input type="number" min="0" value="0" id="addon-qty-${a.id}" onchange="updateAddOnQty('${a.id}')">
+        <input type="number" min="0" max="${stayUnits()}" value="0" id="addon-qty-${a.id}" onchange="updateAddOnQty('${a.id}')">
       </div>
     `).join('');
 
     const units = stayUnits();
     const unitLabel = state.service.billingUnit === 'NIGHT' ? 'night' : 'day';
     document.getElementById('addon-cap-hint').textContent =
-      `Max ${state.client.maxAddOnsPerDay} add-ons per day — up to ${state.client.maxAddOnsPerDay * units} total for this ${units}-${unitLabel} stay.`;
+      `Max ${state.client.maxAddOnsPerDay} add-ons per ${unitLabel}, and each add-on at most once per ${unitLabel} — up to ${units} of any one add-on and ${state.client.maxAddOnsPerDay * units} total for this ${units}-${unitLabel} stay.`;
   }
 
   function updateAddOnQty(addOnId) {
@@ -818,7 +818,8 @@
     let qty = Math.max(0, parseInt(input.value) || 0);
 
     const otherTotal = addOnQtyTotal() - (state.selectedAddOns[addOnId] || 0);
-    const maxAllowed = (state.client.maxAddOnsPerDay * stayUnits()) - otherTotal;
+    // Each add-on at most once per day, and the total still within the daily max.
+    const maxAllowed = Math.min(stayUnits(), (state.client.maxAddOnsPerDay * stayUnits()) - otherTotal);
     if (qty > maxAllowed) {
       qty = Math.max(0, maxAllowed);
       input.value = qty;

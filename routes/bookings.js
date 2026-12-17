@@ -505,6 +505,19 @@ async function validateBookingRequest({ client, serviceType, startDate, endDate,
   const maxAddOnsTotal = client.maxAddOnsPerDay * stayUnits;
   const requestedAddOns = Array.isArray(addOnsSelected) ? addOnsSelected : [];
   const totalQty = requestedAddOns.reduce((sum, a) => sum + (parseInt(a.qty) || 0), 0);
+  // Each add-on can be picked at most once per day, so a 5-night stay allows
+  // up to 5 of any one add-on (summed per id in case it's listed twice).
+  const qtyByAddOn = new Map();
+  requestedAddOns.forEach((a) => qtyByAddOn.set(a.addOnId, (qtyByAddOn.get(a.addOnId) || 0) + (parseInt(a.qty) || 0)));
+  const unitWord = service.billingUnit === 'NIGHT' ? 'night' : 'day';
+  for (const [addOnId, qty] of qtyByAddOn) {
+    if (qty > stayUnits) {
+      const addOnName = client.addOns?.find((a) => a.id === addOnId)?.name || 'An add-on';
+      const err = new Error(`${addOnName} can be chosen at most once per ${unitWord} (${stayUnits} for this ${stayUnits}-${unitWord} stay)`);
+      err.statusCode = 400;
+      throw err;
+    }
+  }
   if (totalQty > maxAddOnsTotal) {
     const err = new Error(`Add-ons selected (${totalQty}) exceed the max of ${client.maxAddOnsPerDay} per day (${maxAddOnsTotal} total for this ${stayUnits}-${service.billingUnit === 'NIGHT' ? 'night' : 'day'} stay)`);
     err.statusCode = 400;
