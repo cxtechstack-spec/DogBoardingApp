@@ -1,13 +1,13 @@
 // Booking request + review routes.
-// GET /availability, POST /contacts, POST /dogs, and POST / are public (no login) —
+// GET /availability, POST /contacts, POST /dogs, POST /, and POST /group are public (no login) —
 // used by the client-facing request.html form. GET /, PUT /:id/confirm,
-// PUT /:id/deny, and PUT /:id/cancel are staff-only, called from the GHL-embedded requests.html queue.
+// PUT /:id/deny, PUT /:id/cancel, and PUT /:id/undo-check-out are staff-only, called from the GHL-embedded requests.html queue.
 
 import { Router } from 'express';
 import db from '../lib/db.js';
 import { asyncHandler } from '../lib/async-handler.js';
 import { decrypt } from '../lib/crypto.js';
-import { checkPoolAvailability } from '../lib/availability.js';
+import { checkPoolAvailability, datesInRange } from '../lib/availability.js';
 import { computeStayTotalFromBooking, computeDepositFromBooking, countUnits } from '../lib/quote.js';
 import { createAndSendInvoice, getInvoiceStatus, getStripeCustomerIdForInvoice, voidInvoice } from '../lib/ghl-invoices.js';
 import { notifyStaff, notifyContactDirect } from '../lib/ghl-notifications.js';
@@ -23,7 +23,7 @@ import {
   dogSummaryFromRecord,
   buildDogFieldMap,
 } from '../lib/ghl-contacts.js';
-import { syncBookingToGoogleCalendar, removeBookingFromGoogleCalendar } from '../lib/google-calendar-sync.js';
+import { syncBookingToGoogleCalendar, removeBookingFromGoogleCalendar, updateBookingOnGoogleCalendar } from '../lib/google-calendar-sync.js';
 
 const router = Router();
 
@@ -65,7 +65,7 @@ async function getClient(ghlLocationId) {
 // there's no shared/global token anymore, each business connects their own account.
 function requireGhlToken(client) {
   if (!client.ghlApiTokenEncrypted) {
-    const err = new Error('Connect your GHL account in Settings first');
+    const err = new Error('Connect your ConnectXperts (CX) account in Settings first');
     err.statusCode = 400;
     throw err;
   }
@@ -196,18 +196,220 @@ async function sendRemainderInvoice({ client, booking, service, locationId, toke
   return { ok: true, remainder, remainderInvoiceId, autoChargeAttempted };
 }
 
+// ---- Family bookings (BookingGroup) ----
+// Dogs requested together share one deposit invoice and one balance invoice,
+// both stored on the group. Every action that can send or void one of those
+// locks the whole family, not just one dog — otherwise checking out the last
+// two dogs at the same moment could each see the other still ACTIVE (no
+// balance sent at all) or each see the other done (two balance invoices).
+function lockKeyFor(booking) {
+  return booking.groupId ? `group:${booking.groupId}` : booking.id;
+}
+
+async function dogNameFor(booking, dogFieldMap, token) {
+  if (!dogFieldMap.objectKey) return 'Dog';
+  const record = await getDogRecord(booking.ghlDogObjectId, dogFieldMap.objectKey, token).catch(() => null);
+  return (record && dogSummaryFromRecord(record, dogFieldMap).name) || 'Dog';
+}
+
+function roundCents(value) {
+  return Math.round(value * 100) / 100;
+}
+
+function bookedDateRange(booking) {
+  return `${booking.startDate.toISOString().slice(0, 10)} to ${booking.endDate.toISOString().slice(0, 10)}`;
+}
+
+// Sends the family's one combined deposit invoice the first time any dog in
+// the group is confirmed, with a line per dog still awaiting review. Every
+// dog on it gets depositAmount stamped (0 when its service takes no deposit),
+// which is also how later confirms know the deposit was already handled and
+// must not send another one.
+async function sendGroupDepositIfNeeded({ client, groupId, locationId, token }) {
+  const group = await db.bookingGroup.findUnique({ where: { id: groupId }, include: { bookings: true } });
+  if (group.bookings.some((b) => b.depositAmount !== null)) return { ok: true, sent: false };
+
+  const dogFieldMap = buildDogFieldMap(client);
+  const included = group.bookings.filter((b) => b.status === 'REQUESTED');
+  const lines = [];
+  for (const booking of included) {
+    const service = client.services.find((s) => s.serviceType === booking.serviceType);
+    if (!service) return { ok: false, status: 400, error: `${booking.serviceType} is no longer configured for this client` };
+    const stayTotal = computeStayTotalFromBooking(booking, service);
+    const deposit = computeDepositFromBooking(booking, service);
+    lines.push({ booking, stayTotal, deposit });
+  }
+
+  const totalDeposit = roundCents(lines.reduce((sum, line) => sum + line.deposit, 0));
+  let ghlInvoiceId = null;
+  if (totalDeposit > 0) {
+    const contact = await getContact(group.ghlOwnerContactId, token);
+    if (!contact) return { ok: false, status: 404, error: 'Owner contact not found' };
+
+    const items = [];
+    for (const line of lines.filter((l) => l.deposit > 0)) {
+      const dogName = await dogNameFor(line.booking, dogFieldMap, token);
+      const estimatedRemainder = roundCents(line.stayTotal - line.deposit);
+      items.push({
+        name: `${dogName} — Deposit — ${SERVICE_LABELS[line.booking.serviceType] || line.booking.serviceType} (${bookedDateRange(line.booking)})`,
+        // Same breakdown as the single-dog deposit (see PUT /:id/confirm).
+        description: `Total Due: $${line.stayTotal.toFixed(2)}  —  Deposit Due Now: $${line.deposit.toFixed(2)}  —  Estimated Remainder Due at Pick-Up: $${estimatedRemainder.toFixed(2)}`,
+        amount: line.deposit,
+      });
+    }
+    const created = await createAndSendInvoice({
+      locationId,
+      contact,
+      description: `Deposit — Family Booking (${items.length} dogs)`,
+      items,
+      token,
+    });
+    ghlInvoiceId = created.invoiceId;
+  }
+
+  await db.$transaction([
+    db.bookingGroup.update({ where: { id: group.id }, data: { ghlInvoiceId } }),
+    ...lines.map((line) => db.booking.update({ where: { id: line.booking.id }, data: { depositAmount: line.deposit } })),
+  ]);
+  return { ok: true, sent: totalDeposit > 0, totalDeposit, invoiceId: ghlInvoiceId };
+}
+
+// Which statuses still have to move before the family's balance can go out,
+// and which dogs get billed on it — depends on whether this business bills
+// at Check In or at Check Out (see Client.finalInvoiceTiming). REQUESTED
+// counts as outstanding: a dog confirmed after the balance went out would
+// otherwise never be billed.
+const GROUP_OUTSTANDING_STATUSES = {
+  at_checkout: ['REQUESTED', 'CONFIRMED', 'ACTIVE'],
+  at_checkin: ['REQUESTED', 'CONFIRMED'],
+};
+const GROUP_BILLED_STATUSES = {
+  at_checkout: ['COMPLETED'],
+  at_checkin: ['ACTIVE', 'COMPLETED'],
+};
+
+// The family's one balance invoice, with a line per dog — sent once the last
+// dog is done (checked out, or checked in under 'at_checkin'), never before
+// and never twice. `current` is the dog mid-transition, with its new status
+// (and actual dates) already applied but not yet saved, or null.
+// Same deposit handling as sendRemainderInvoice: an unpaid deposit is voided
+// since its amount is folded into this invoice instead.
+async function sendGroupRemainderIfReady({ client, groupId, current, locationId, token }) {
+  const group = await db.bookingGroup.findUnique({ where: { id: groupId }, include: { bookings: true } });
+  if (group.ghlRemainderInvoiceId) return { ok: true, sent: false, alreadySent: true };
+
+  const timing = client.finalInvoiceTiming === 'at_checkin' ? 'at_checkin' : 'at_checkout';
+  const members = group.bookings.map((b) => (current && b.id === current.id ? { ...b, ...current } : b));
+  if (members.some((b) => GROUP_OUTSTANDING_STATUSES[timing].includes(b.status))) {
+    return { ok: true, sent: false, pending: true };
+  }
+  const billed = members.filter((b) => GROUP_BILLED_STATUSES[timing].includes(b.status));
+  if (!billed.length) return { ok: true, sent: false };
+
+  const dogFieldMap = buildDogFieldMap(client);
+  const lines = [];
+  for (const booking of billed) {
+    const service = client.services.find((s) => s.serviceType === booking.serviceType);
+    if (!service) return { ok: false, status: 400, error: `${booking.serviceType} is no longer configured for this client` };
+    lines.push({ booking, stayTotal: computeStayTotalFromBooking(booking, service), credit: 0 });
+  }
+
+  let depositPaid = 0;
+  if (group.ghlInvoiceId) {
+    const depositStatus = await getInvoiceStatus(group.ghlInvoiceId, locationId, token);
+    depositPaid = depositStatus.amountPaid ?? 0;
+  }
+
+  // Only the deposit lines of the dogs billed here are credited. Anything
+  // paid toward a dog that was later cancelled or denied stays with staff's
+  // decision on that cancellation (refund, forfeit, credit) instead of being
+  // silently applied here as well.
+  const billedDeposits = roundCents(lines.reduce((sum, l) => sum + (l.booking.depositAmount ?? 0), 0));
+  const credit = roundCents(Math.min(depositPaid, billedDeposits));
+  // Each dog's line gets its own share of the credit so the invoice reads
+  // per dog. Two passes: proportional shares first (capped so no line goes
+  // negative, e.g. an early pickup under a flat deposit), then any cents left
+  // from rounding or capping go to whichever lines still have a balance.
+  let creditLeft = credit;
+  for (const line of lines) {
+    const share = billedDeposits ? roundCents(credit * (line.booking.depositAmount ?? 0) / billedDeposits) : 0;
+    line.credit = roundCents(Math.min(share, line.stayTotal, creditLeft));
+    creditLeft = roundCents(creditLeft - line.credit);
+  }
+  for (const line of lines) {
+    if (creditLeft <= 0) break;
+    const extra = roundCents(Math.min(creditLeft, line.stayTotal - line.credit));
+    line.credit = roundCents(line.credit + extra);
+    creditLeft = roundCents(creditLeft - extra);
+  }
+
+  const remainder = roundCents(lines.reduce((sum, l) => sum + l.stayTotal - l.credit, 0));
+  if (remainder <= 0) return { ok: true, sent: false, remainder, remainderInvoiceId: null, autoChargeAttempted: false };
+
+  const contact = await getContact(group.ghlOwnerContactId, token);
+  if (!contact) return { ok: false, status: 404, error: 'Owner contact not found' };
+
+  const items = [];
+  for (const line of lines) {
+    const due = roundCents(line.stayTotal - line.credit);
+    if (due <= 0) continue;
+    const start = line.booking.actualStartDate ?? line.booking.startDate;
+    const end = line.booking.actualEndDate ?? line.booking.endDate;
+    const dogName = await dogNameFor(line.booking, dogFieldMap, token);
+    items.push({
+      name: `${dogName} — Balance Due — ${SERVICE_LABELS[line.booking.serviceType] || line.booking.serviceType} (${start.toISOString().slice(0, 10)} to ${end.toISOString().slice(0, 10)})`,
+      description: `Total: $${line.stayTotal.toFixed(2)}  —  Deposit Paid: -$${line.credit.toFixed(2)}  —  Total Due Now: $${due.toFixed(2)}`,
+      amount: due,
+    });
+  }
+  const description = `Balance Due — Family Booking (${lines.length} dogs)`;
+  const created = await createAndSendInvoice({ locationId, contact, description, items, token });
+  const remainderInvoiceId = created.invoiceId;
+  await db.bookingGroup.update({ where: { id: group.id }, data: { ghlRemainderInvoiceId: remainderInvoiceId } });
+
+  if (group.ghlInvoiceId && depositPaid === 0) {
+    try {
+      await voidInvoice(group.ghlInvoiceId, locationId, token);
+    } catch (err) {
+      console.warn(`Failed to void stale group deposit invoice ${group.ghlInvoiceId}: ${err.message}`);
+    }
+  }
+
+  let autoChargeAttempted = false;
+  if (client.balanceAutoChargeWebhookUrl) {
+    const chargeBooking = current ?? billed[0];
+    const stripeCustomerId = await ensureStripeCustomerId({
+      id: chargeBooking.id,
+      ghlInvoiceId: group.ghlInvoiceId,
+      stripeCustomerId: billed.find((b) => b.stripeCustomerId)?.stripeCustomerId ?? null,
+    }, locationId, token);
+    if (stripeCustomerId) {
+      autoChargeAttempted = await postToWebhook(client.balanceAutoChargeWebhookUrl, {
+        stripeCustomerId,
+        amountCents: Math.round(remainder * 100),
+        description,
+      });
+    }
+  }
+
+  return { ok: true, sent: true, remainder, remainderInvoiceId, autoChargeAttempted, dogCount: lines.length };
+}
+
 // Shared dog/owner/vaccine/unit enrichment — used by both the staff queue and
 // the calendar view, which need the same live-resolved GHL + unit info per booking.
 // Degrades gracefully (dog: null) if the mapping isn't configured yet, rather than
 // failing the whole dashboard — staff should still see requests either way.
 async function enrichBooking(booking, dogFieldMap, locationId, token) {
+  // A family booking's deposit lives on its group, not on the booking itself.
+  const group = booking.groupId ? await db.bookingGroup.findUnique({ where: { id: booking.groupId } }) : null;
+  const depositInvoiceId = booking.ghlInvoiceId ?? group?.ghlInvoiceId ?? null;
   const [dogRecord, contact, unit, depositStatus] = await Promise.all([
     dogFieldMap.objectKey ? getDogRecord(booking.ghlDogObjectId, dogFieldMap.objectKey, token) : null,
     getContact(booking.ghlOwnerContactId, token),
     booking.unitId ? db.unit.findUnique({ where: { id: booking.unitId } }) : null,
     // null here means "no deposit was required for this booking", not "unknown" —
     // ghlInvoiceId only ever gets set at Confirm time when a deposit applies.
-    booking.ghlInvoiceId ? getInvoiceStatus(booking.ghlInvoiceId, locationId, token).catch(() => null) : null,
+    depositInvoiceId ? getInvoiceStatus(depositInvoiceId, locationId, token).catch(() => null) : null,
   ]);
   return {
     ...booking,
@@ -216,7 +418,7 @@ async function enrichBooking(booking, dogFieldMap, locationId, token) {
     owner: contact ? { name: `${contact.firstName ?? ''} ${contact.lastName ?? ''}`.trim(), phone: contact.phone, email: contact.email } : null,
     vaccine: dogRecord ? vaccineStatusFromRecord(dogRecord, dogFieldMap.vaccineKeys) : { tracked: false, current: false, missing: false, expirationDate: null },
     unit: unit ? { id: unit.id, name: unit.name } : null,
-    deposit: booking.ghlInvoiceId ? { required: true, paid: depositStatus?.paid ?? null } : { required: false, paid: null },
+    deposit: depositInvoiceId ? { required: true, paid: depositStatus?.paid ?? null } : { required: false, paid: null },
   };
 }
 
@@ -460,6 +662,65 @@ router.put('/dogs/:id/care-info', asyncHandler(async (req, res) => {
   res.json({ dog });
 }));
 
+// Checks one booking request and builds the row to save — shared by POST /
+// and POST /group so a family booking goes through exactly the same checks
+// as a single one. Throws with statusCode 400/409 on a bad request.
+async function prepareBookingRequest({ client, body, dogFieldMap, token }) {
+  const {
+    serviceType,
+    startDate,
+    endDate,
+    dropOffTime,
+    pickUpTime,
+    addOnsSelected,
+    ghlDogObjectId,
+    ghlOwnerContactId,
+  } = body ?? {};
+
+  if (!serviceType || !startDate || !endDate || !dropOffTime || !pickUpTime || !ghlDogObjectId || !ghlOwnerContactId) {
+    const err = new Error('serviceType, startDate, endDate, dropOffTime, pickUpTime, ghlDogObjectId, and ghlOwnerContactId required');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(dropOffTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(pickUpTime)) {
+    const err = new Error('dropOffTime and pickUpTime must be in HH:MM 24-hour format');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const { service, requestedAddOns } = await validateBookingRequest({ client, serviceType, startDate, endDate, addOnsSelected });
+
+  const snapshotAddOns = requestedAddOns.map((requested) => {
+    const addOn = client.addOns.find((a) => a.id === requested.addOnId);
+    if (!addOn) throw new Error(`Unknown add-on: ${requested.addOnId}`);
+    return { addOnId: addOn.id, name: addOn.name, price: addOn.price, qty: parseInt(requested.qty) || 1 };
+  });
+
+  let vaccineCheck;
+  try {
+    const status = await getVaccineStatus(ghlDogObjectId, dogFieldMap, token);
+    vaccineCheck = { checked: true, timestamp: new Date().toISOString(), details: status };
+  } catch {
+    vaccineCheck = { checked: false, timestamp: new Date().toISOString(), details: null };
+  }
+
+  const data = {
+    clientId: client.id,
+    ghlDogObjectId,
+    ghlOwnerContactId,
+    serviceType,
+    startDate: new Date(startDate),
+    endDate: new Date(endDate),
+    dropOffTime,
+    pickUpTime,
+    addOnsSelected: JSON.stringify(snapshotAddOns),
+    status: 'REQUESTED',
+    lockedRate: service.baseRate,
+    vaccineCheckBooking: JSON.stringify(vaccineCheck),
+  };
+  return { data, vaccineCheck };
+}
+
 // POST /api/bookings?location_id=
 // Creates a booking request. Capacity is a hard gate; vaccine status is
 // informational only and never blocks submission. No payment is collected at
@@ -470,62 +731,13 @@ router.post('/', asyncHandler(async (req, res) => {
   const locationId = req.query.location_id;
   if (!locationId) return res.status(400).json({ error: 'location_id required' });
 
-  const {
-    serviceType,
-    startDate,
-    endDate,
-    dropOffTime,
-    pickUpTime,
-    addOnsSelected,
-    ghlDogObjectId,
-    ghlOwnerContactId,
-  } = req.body;
-
-  if (!serviceType || !startDate || !endDate || !dropOffTime || !pickUpTime || !ghlDogObjectId || !ghlOwnerContactId) {
-    return res.status(400).json({ error: 'serviceType, startDate, endDate, dropOffTime, pickUpTime, ghlDogObjectId, and ghlOwnerContactId required' });
-  }
-  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(dropOffTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(pickUpTime)) {
-    return res.status(400).json({ error: 'dropOffTime and pickUpTime must be in HH:MM 24-hour format' });
-  }
-
   const client = await getClient(locationId);
   if (!client) return res.status(404).json({ error: 'Client not found' });
   const token = requireGhlToken(client);
-
-  const { service, requestedAddOns } = await validateBookingRequest({ client, serviceType, startDate, endDate, addOnsSelected });
-
-  const snapshotAddOns = requestedAddOns.map((requested) => {
-    const addOn = client.addOns.find((a) => a.id === requested.addOnId);
-    if (!addOn) throw new Error(`Unknown add-on: ${requested.addOnId}`);
-    return { addOnId: addOn.id, name: addOn.name, price: addOn.price, qty: parseInt(requested.qty) || 1 };
-  });
-
   const dogFieldMap = buildDogFieldMap(client);
 
-  let vaccineCheck;
-  try {
-    const status = await getVaccineStatus(ghlDogObjectId, dogFieldMap, token);
-    vaccineCheck = { checked: true, timestamp: new Date().toISOString(), details: status };
-  } catch {
-    vaccineCheck = { checked: false, timestamp: new Date().toISOString(), details: null };
-  }
-
-  const booking = await db.booking.create({
-    data: {
-      clientId: client.id,
-      ghlDogObjectId,
-      ghlOwnerContactId,
-      serviceType,
-      startDate: new Date(startDate),
-      endDate: new Date(endDate),
-      dropOffTime,
-      pickUpTime,
-      addOnsSelected: JSON.stringify(snapshotAddOns),
-      status: 'REQUESTED',
-      lockedRate: service.baseRate,
-      vaccineCheckBooking: JSON.stringify(vaccineCheck),
-    },
-  });
+  const { data, vaccineCheck } = await prepareBookingRequest({ client, body: req.body, dogFieldMap, token });
+  const booking = await db.booking.create({ data });
 
   res.status(201).json({ booking });
 
@@ -533,6 +745,74 @@ router.post('/', asyncHandler(async (req, res) => {
   if (client.staffNotifyPhone) {
     notifyBookingRequest({ client, booking, dogFieldMap, vaccineCheck, locationId, token }).catch((err) => {
       console.warn(`Staff notification failed: ${err.message}`);
+    });
+  }
+}));
+
+// POST /api/bookings/group?location_id=
+// Body: { bookings: [ ...same fields as POST / , one per dog ] }
+// A household booking several dogs at once. All-or-nothing: every dog is
+// checked first, then the group and every booking are created in one
+// transaction, so a problem with one dog never leaves the others half-booked.
+// The family then gets one combined deposit invoice and one combined balance
+// invoice instead of one of each per dog (see sendGroupDepositIfNeeded and
+// sendGroupRemainderIfReady).
+const MAX_DOGS_PER_GROUP = 10;
+
+router.post('/group', asyncHandler(async (req, res) => {
+  const locationId = req.query.location_id;
+  if (!locationId) return res.status(400).json({ error: 'location_id required' });
+
+  const entries = req.body?.bookings;
+  if (!Array.isArray(entries) || entries.length < 2) {
+    return res.status(400).json({ error: 'bookings must be an array of at least 2 dogs — use POST /api/bookings for one' });
+  }
+  if (entries.length > MAX_DOGS_PER_GROUP) {
+    return res.status(400).json({ error: `A family booking can include at most ${MAX_DOGS_PER_GROUP} dogs` });
+  }
+  // One family, one owner — the combined invoices go to a single contact.
+  const ownerContactId = entries[0]?.ghlOwnerContactId;
+  if (entries.some((entry) => entry?.ghlOwnerContactId !== ownerContactId)) {
+    return res.status(400).json({ error: 'Every dog in a family booking must have the same ghlOwnerContactId' });
+  }
+  const dogIds = entries.map((entry) => entry?.ghlDogObjectId);
+  if (new Set(dogIds).size !== dogIds.length) {
+    return res.status(400).json({ error: 'The same dog is listed more than once' });
+  }
+
+  const client = await getClient(locationId);
+  if (!client) return res.status(404).json({ error: 'Client not found' });
+  const token = requireGhlToken(client);
+  const dogFieldMap = buildDogFieldMap(client);
+
+  const prepared = [];
+  for (const [index, entry] of entries.entries()) {
+    try {
+      prepared.push(await prepareBookingRequest({ client, body: entry, dogFieldMap, token }));
+    } catch (err) {
+      // index lets the form say which dog was the problem.
+      return res.status(err.statusCode || 500).json({ error: err.message, index });
+    }
+  }
+
+  const { group, bookings } = await db.$transaction(async (tx) => {
+    const createdGroup = await tx.bookingGroup.create({
+      data: { clientId: client.id, ghlOwnerContactId: ownerContactId },
+    });
+    const createdBookings = [];
+    for (const { data } of prepared) {
+      createdBookings.push(await tx.booking.create({ data: { ...data, groupId: createdGroup.id } }));
+    }
+    return { group: createdGroup, bookings: createdBookings };
+  });
+
+  res.status(201).json({ group, bookings });
+
+  if (client.staffNotifyPhone) {
+    bookings.forEach((booking, index) => {
+      notifyBookingRequest({ client, booking, dogFieldMap, vaccineCheck: prepared[index].vaccineCheck, locationId, token }).catch((err) => {
+        console.warn(`Staff notification failed: ${err.message}`);
+      });
     });
   }
 }));
@@ -555,16 +835,20 @@ router.get('/', asyncHandler(async (req, res) => {
   // sorted by stay date, which is what matters for check-in/out planning.
   // Cancelled is a log, so newest first and capped — it only ever grows, and
   // each row costs live GHL lookups to enrich. Ones cancelled before the log
-  // existed have no cancelledAt, so they sort last.
+  // existed have no cancelledAt, so they sort last. Completed is only shown
+  // so a recent check-out can be undone, so it's the 20 most recent pickups.
   const orderBy = status === 'REQUESTED'
     ? { createdAt: 'asc' }
     : status === 'CANCELLED'
       ? [{ cancelledAt: { sort: 'desc', nulls: 'last' } }, { updatedAt: 'desc' }]
-      : { startDate: 'asc' };
+      : status === 'COMPLETED'
+        ? [{ actualEndDate: { sort: 'desc', nulls: 'last' } }, { updatedAt: 'desc' }]
+        : { startDate: 'asc' };
+  const take = status === 'CANCELLED' ? 50 : status === 'COMPLETED' ? 20 : undefined;
   const bookings = await db.booking.findMany({
     where: { clientId: client.id, status },
     orderBy,
-    take: status === 'CANCELLED' ? 50 : undefined,
+    take,
   });
 
   const enriched = await Promise.all(bookings.map((b) => enrichBooking(b, dogFieldMap, locationId, token)));
@@ -639,7 +923,7 @@ router.get('/calendar', asyncHandler(async (req, res) => {
     pools: client.capacityPools.map((p) => ({
       id: p.id,
       name: p.name,
-      units: p.units.map((u) => ({ id: u.id, name: u.name })),
+      units: p.units.map((u) => ({ id: u.id, name: u.name, maxDogs: u.maxDogs, imageUrl: u.imageUrl })),
     })),
   });
 }));
@@ -663,6 +947,53 @@ router.get('/:id', asyncHandler(async (req, res) => {
   const enriched = await enrichBooking(booking, dogFieldMap, locationId, token);
   res.json({ booking: enriched });
 }));
+
+// Whether `booking` can go in `unit` for its dates. A unit normally holds
+// one dog; one set to hold more (Unit.maxDogs) is only ever shared between
+// dogs of the same household, never with strangers. Counted per day, so two
+// stays that each overlap this one but never each other don't fill it up.
+// Returns null if it fits, otherwise the reason to show staff.
+async function checkUnitFits({ unit, booking }) {
+  const conflict = await findUnitConflict({ unit, booking, startDate: booking.startDate, endDate: booking.endDate });
+  if (!conflict) return null;
+  if (conflict.kind === 'full') return `${unit.name} is full on ${conflict.day} — it holds ${conflict.maxDogs} dogs`;
+  return (unit.maxDogs ?? 1) <= 1
+    ? `${unit.name} is already booked for overlapping dates`
+    : `${unit.name} is already booked by another household for overlapping dates — only dogs from the same family can share it`;
+}
+
+// The rule behind checkUnitFits, for any dates (Edit checks the new dates
+// before saving them). Returns null, or { kind: 'taken', other } when another
+// household's dog (or any dog, in a one-dog unit) is in the way, or
+// { kind: 'full', day, maxDogs, other } when same-family dogs fill it.
+async function findUnitConflict({ unit, booking, startDate, endDate }) {
+  const overlapping = await db.booking.findMany({
+    where: {
+      unitId: unit.id,
+      status: { in: ['CONFIRMED', 'ACTIVE'] },
+      startDate: { lte: endDate },
+      endDate: { gte: startDate },
+      id: { not: booking.id },
+    },
+    orderBy: { startDate: 'asc' },
+  });
+  if (!overlapping.length) return null;
+
+  const maxDogs = unit.maxDogs ?? 1;
+  if (maxDogs <= 1) return { kind: 'taken', other: overlapping[0] };
+
+  const stranger = overlapping.find((other) => !(other.ghlOwnerContactId === booking.ghlOwnerContactId
+    || (booking.groupId && other.groupId === booking.groupId)));
+  if (stranger) return { kind: 'taken', other: stranger };
+
+  for (const day of datesInRange(startDate, endDate)) {
+    const sharing = overlapping.filter((other) => other.startDate <= day && other.endDate >= day);
+    if (sharing.length + 1 > maxDogs) {
+      return { kind: 'full', day: day.toISOString().slice(0, 10), maxDogs, other: sharing[0] };
+    }
+  }
+  return null;
+}
 
 // PUT /api/bookings/:id/confirm
 // Staff picks a specific unit from the service's capacity pool — no auto-assignment.
@@ -695,17 +1026,35 @@ router.put('/:id/confirm', asyncHandler(async (req, res) => {
     return res.status(400).json({ error: "That unit isn't part of this booking's capacity pool" });
   }
 
-  const overlapping = await db.booking.findFirst({
-    where: {
-      unitId,
-      status: { in: ['CONFIRMED', 'ACTIVE'] },
-      startDate: { lte: booking.endDate },
-      endDate: { gte: booking.startDate },
-      id: { not: booking.id },
-    },
-  });
-  if (overlapping) {
-    return res.status(409).json({ error: `${unit.name} is already booked for overlapping dates` });
+  const unitProblem = await checkUnitFits({ unit, booking });
+  if (unitProblem) return res.status(409).json({ error: unitProblem });
+
+  // Family booking: the first dog confirmed sends one deposit invoice for the
+  // whole family; every later confirm just assigns the unit. Locked per
+  // family so two dogs confirmed at once can't both send a deposit.
+  if (booking.groupId) {
+    const result = await withBookingLock(lockKeyFor(booking), async () => {
+      const token = requireGhlToken(client);
+      const depositResult = await sendGroupDepositIfNeeded({ client, groupId: booking.groupId, locationId, token });
+      if (!depositResult.ok) return { status: depositResult.status, body: { error: depositResult.error } };
+
+      const updated = await db.booking.update({
+        where: { id: booking.id },
+        data: { status: 'CONFIRMED', unitId },
+      });
+      return { status: 200, body: { booking: updated, groupDepositSent: depositResult.sent, groupDepositTotal: depositResult.totalDeposit ?? null } };
+    });
+    if (result === null) {
+      return res.status(409).json({ error: 'Another dog in this family is being updated — please wait a moment and try again.' });
+    }
+    res.status(result.status).json(result.body);
+
+    if (result.status === 200 && client.googleAccessTokenEncrypted) {
+      syncBookingToGoogleCalendar({ client, booking: result.body.booking, locationId, token: requireGhlToken(client) }).catch((err) => {
+        console.warn(`Google Calendar sync failed for booking ${booking.id}: ${err.message}`);
+      });
+    }
+    return;
   }
 
   // Send the deposit invoice before touching the booking record, so a GHL
@@ -752,6 +1101,156 @@ router.put('/:id/confirm', asyncHandler(async (req, res) => {
   }
 }));
 
+// PUT /api/bookings/:id/edit
+// Body (every field optional — anything left out keeps its current value):
+//   { startDate, endDate: 'YYYY-MM-DD', dropOffTime, pickUpTime: 'HH:MM', unitId }
+// Changes a booking's booked dates/times (and, once it has one, its kennel)
+// after it was submitted — e.g. a placeholder check-out date. The booked dates
+// drive the calendar and the kennel-overlap checks, so a CONFIRMED/ACTIVE
+// edit is checked against the kennel with the NEW dates before saving.
+// Never touches invoices: they're already sent, so staff get a warning to
+// adjust them in CX instead. Actual check-in/out dates, the locked rate and
+// the status are never changed here.
+const EDITABLE_STATUSES = ['REQUESTED', 'CONFIRMED', 'ACTIVE'];
+const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+// 'YYYY-MM-DD' -> the same UTC-midnight Date POST / stores, or null if it's
+// not a real calendar date (e.g. 2030-02-31).
+function parseCalendarDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) return null;
+  return parsed;
+}
+
+router.put('/:id/edit', asyncHandler(async (req, res) => {
+  const locationId = req.query.location_id;
+  if (!locationId) return res.status(400).json({ error: 'location_id required' });
+  const client = await getClient(locationId);
+  if (!client) return res.status(404).json({ error: 'Client not found' });
+
+  const booking = await db.booking.findUnique({ where: { id: req.params.id } });
+  if (!booking || booking.clientId !== client.id) return res.status(404).json({ error: 'Booking not found' });
+  if (!EDITABLE_STATUSES.includes(booking.status)) {
+    return res.status(400).json({ error: `Cannot edit a booking with status ${booking.status}` });
+  }
+
+  const body = req.body ?? {};
+  const startDate = body.startDate === undefined ? booking.startDate : parseCalendarDate(body.startDate);
+  const endDate = body.endDate === undefined ? booking.endDate : parseCalendarDate(body.endDate);
+  if (!startDate || !endDate) return res.status(400).json({ error: 'startDate and endDate must be valid dates (YYYY-MM-DD)' });
+  // Same-day stays are allowed, as on the request form.
+  if (endDate < startDate) return res.status(400).json({ error: 'The check-out date cannot be before the check-in date' });
+  if (booking.status === 'ACTIVE' && booking.actualStartDate && endDate < booking.actualStartDate) {
+    return res.status(400).json({ error: 'The check-out date cannot be before the day this dog actually checked in' });
+  }
+
+  // Blank or missing times keep the current ones.
+  const dropOffTime = body.dropOffTime ? body.dropOffTime : booking.dropOffTime;
+  const pickUpTime = body.pickUpTime ? body.pickUpTime : booking.pickUpTime;
+  if ((body.dropOffTime && !TIME_PATTERN.test(body.dropOffTime)) || (body.pickUpTime && !TIME_PATTERN.test(body.pickUpTime))) {
+    return res.status(400).json({ error: 'dropOffTime and pickUpTime must be in HH:MM 24-hour format' });
+  }
+
+  const service = client.services.find((s) => s.serviceType === booking.serviceType);
+  if (!service) return res.status(400).json({ error: `${booking.serviceType} is no longer configured for this client` });
+
+  const result = await withBookingLock(lockKeyFor(booking), async () => {
+    let unitId = booking.unitId;
+    let availabilityWarning = null;
+
+    if (booking.status === 'REQUESTED') {
+      // No kennel yet, so nothing to clash with — but staff should know now,
+      // before confirming, if the new dates have no room at all. Doesn't block.
+      try {
+        const availability = await checkPoolAvailability({ capacityPoolId: service.capacityPoolId, startDate, endDate });
+        if (!availability.available) {
+          availabilityWarning = `Heads up: there's no free kennel on ${availability.blockedDate} for these dates. The change was saved, but you'll need a spot to open up before you can confirm it.`;
+        }
+      } catch (err) {
+        console.warn(`Availability check after edit failed for booking ${booking.id}: ${err.message}`);
+      }
+    } else {
+      const targetUnitId = body.unitId || booking.unitId;
+      if (!targetUnitId) return { status: 400, body: { error: 'Choose a kennel for this booking' } };
+
+      // Same pool rule as /confirm and /reassign-unit.
+      const unit = await db.unit.findUnique({ where: { id: targetUnitId } });
+      const allowedPoolIds = [service.capacityPoolId, service.capacityPool.fallbackPoolId].filter(Boolean);
+      if (!unit || !allowedPoolIds.includes(unit.capacityPoolId)) {
+        return { status: 400, body: { error: "That unit isn't part of this booking's capacity pool" } };
+      }
+
+      const conflict = await findUnitConflict({ unit, booking, startDate, endDate });
+      if (conflict) {
+        if (conflict.kind === 'full') {
+          return { status: 409, body: { error: `${unit.name} is full on ${conflict.day} — it holds ${conflict.maxDogs} dogs. Pick a different kennel.` } };
+        }
+        let dogName = null;
+        try {
+          dogName = await dogNameFor(conflict.other, buildDogFieldMap(client), requireGhlToken(client));
+        } catch {
+          dogName = null;
+        }
+        const byDog = dogName && dogName !== 'Dog' ? ` by ${dogName}` : '';
+        return {
+          status: 409,
+          body: { error: `${unit.name} is already booked for those dates${byDog} (${bookedDateRange(conflict.other)}). Pick a different kennel.` },
+        };
+      }
+      unitId = unit.id;
+    }
+
+    const oldTotal = computeStayTotalFromBooking(booking, service);
+    const edited = { ...booking, startDate, endDate };
+    const newTotal = computeStayTotalFromBooking(edited, service);
+    const newDeposit = computeDepositFromBooking(edited, service);
+    const datesChanged = startDate.getTime() !== booking.startDate.getTime() || endDate.getTime() !== booking.endDate.getTime();
+
+    // A family booking's invoices live on its group (see BookingGroup).
+    const group = booking.groupId ? await db.bookingGroup.findUnique({ where: { id: booking.groupId } }) : null;
+    const depositInvoiceId = booking.ghlInvoiceId ?? group?.ghlInvoiceId ?? null;
+    const balanceInvoiceId = booking.ghlRemainderInvoiceId ?? group?.ghlRemainderInvoiceId ?? null;
+    let invoiceWarning = null;
+    if (datesChanged && (depositInvoiceId || balanceInvoiceId)) {
+      const parts = ['The dates changed but the invoices already sent in CX were not updated.'];
+      if (depositInvoiceId) parts.push('The deposit invoice shows the old dates and amount.');
+      if (balanceInvoiceId) parts.push('The balance invoice was also based on the old dates.');
+      if (group) parts.push("This dog is part of a family booking, so these are the family's combined invoices.");
+      parts.push('Check them in CX and adjust them there if needed.');
+      invoiceWarning = parts.join(' ');
+    }
+
+    const updated = await db.booking.update({
+      where: { id: booking.id },
+      data: { startDate, endDate, dropOffTime, pickUpTime, ...(unitId !== booking.unitId ? { unitId } : {}) },
+    });
+
+    return {
+      status: 200,
+      body: { booking: updated, oldTotal, newTotal, newDeposit, invoiceWarning, availabilityWarning },
+      calendarNeedsUpdate: datesChanged || dropOffTime !== booking.dropOffTime || pickUpTime !== booking.pickUpTime,
+    };
+  });
+
+  if (result === null) {
+    return res.status(409).json({ error: 'This booking is already being updated — please wait a moment and try again.' });
+  }
+  res.status(result.status).json(result.body);
+
+  // Fire-and-forget, like the sync at Confirm — a Google problem never fails the edit.
+  if (result.status === 200 && result.calendarNeedsUpdate && result.body.booking.googleEventId && client.googleAccessTokenEncrypted) {
+    try {
+      const token = requireGhlToken(client);
+      updateBookingOnGoogleCalendar({ client, booking: result.body.booking, token }).catch((err) => {
+        console.warn(`Google Calendar update failed for booking ${booking.id}: ${err.message}`);
+      });
+    } catch (err) {
+      console.warn(`Google Calendar update skipped for booking ${booking.id}: ${err.message}`);
+    }
+  }
+}));
+
 // PUT /api/bookings/:id/reassign-unit
 // Moves an already-confirmed/active booking to a different unit (e.g. dragging
 // a dog to a different kennel/crate on the calendar) without touching its
@@ -782,18 +1281,8 @@ router.put('/:id/reassign-unit', asyncHandler(async (req, res) => {
     return res.status(400).json({ error: "That unit isn't part of this booking's capacity pool" });
   }
 
-  const overlapping = await db.booking.findFirst({
-    where: {
-      unitId,
-      status: { in: ['CONFIRMED', 'ACTIVE'] },
-      startDate: { lte: booking.endDate },
-      endDate: { gte: booking.startDate },
-      id: { not: booking.id },
-    },
-  });
-  if (overlapping) {
-    return res.status(409).json({ error: `${unit.name} is already booked for overlapping dates` });
-  }
+  const unitProblem = await checkUnitFits({ unit, booking });
+  if (unitProblem) return res.status(409).json({ error: unitProblem });
 
   const updated = await db.booking.update({
     where: { id: req.params.id },
@@ -820,12 +1309,44 @@ router.put('/:id/deny', asyncHandler(async (req, res) => {
     return res.status(400).json({ error: `Cannot deny a booking with status ${booking.status}` });
   }
 
-  const updated = await db.booking.update({
-    where: { id: req.params.id },
-    data: { status: 'DENIED', denialReason: denialReason ?? null },
-  });
+  // Family booking: if the rest of the family is already done, this was the
+  // last dog holding up their combined balance invoice, so it goes out now —
+  // before the deny is saved, so a GHL failure leaves this dog retryable.
+  let groupResult = null;
+  if (booking.groupId) {
+    groupResult = await withBookingLock(lockKeyFor(booking), async () => {
+      const token = requireGhlToken(client);
+      const group = await db.bookingGroup.findUnique({ where: { id: booking.groupId } });
+      const balance = await sendGroupRemainderIfReady({
+        client, groupId: booking.groupId, current: { id: booking.id, status: 'DENIED' }, locationId, token,
+      });
+      if (!balance.ok) return { status: balance.status, body: { error: balance.error } };
 
-  res.json({ booking: updated });
+      const updated = await db.booking.update({
+        where: { id: booking.id },
+        data: { status: 'DENIED', denialReason: denialReason ?? null },
+      });
+      // The family's deposit invoice already includes this dog's deposit and
+      // isn't changed automatically, since the other dogs are still on it.
+      const warning = group?.ghlInvoiceId && booking.depositAmount > 0
+        ? `This dog's $${booking.depositAmount.toFixed(2)} deposit is on the family's combined deposit invoice, which was left as-is because it also covers the other dogs. Adjust or refund it in CX if needed.`
+        : null;
+      return { status: 200, body: { booking: updated, warning, groupBalanceSent: balance.sent } };
+    });
+    if (groupResult === null) {
+      return res.status(409).json({ error: 'Another dog in this family is being updated — please wait a moment and try again.' });
+    }
+    if (groupResult.status !== 200) return res.status(groupResult.status).json(groupResult.body);
+  }
+
+  const updated = groupResult
+    ? groupResult.body.booking
+    : await db.booking.update({
+      where: { id: req.params.id },
+      data: { status: 'DENIED', denialReason: denialReason ?? null },
+    });
+
+  res.json(groupResult ? groupResult.body : { booking: updated });
 
   // Fire-and-forget — staff should get their response fast regardless of
   // notification delivery, same pattern as the new-booking staff SMS.
@@ -875,13 +1396,43 @@ router.put('/:id/cancel', asyncHandler(async (req, res) => {
     return res.status(400).json({ error: `Cannot cancel a booking with status ${booking.status}` });
   }
 
-  const result = await withBookingLock(booking.id, async () => {
+  const result = await withBookingLock(lockKeyFor(booking), async () => {
     let anyPaid = false;
     let anyVoided = false;
+    let warning = null;
+    let groupBalanceSent = false;
+    let invoiceIds = [booking.ghlInvoiceId, booking.ghlRemainderInvoiceId];
+
+    // Family booking: its invoices are the group's. While any other dog is
+    // still on them they're left open (voiding would wipe out the other
+    // dogs' billing too) and staff are told to adjust this dog's part in GHL.
+    // Once this is the family's last live dog, they're handled exactly like
+    // a single booking's invoices below.
+    if (booking.groupId) {
+      const group = await db.bookingGroup.findUnique({ where: { id: booking.groupId }, include: { bookings: true } });
+      const othersStillBooked = group.bookings.some((b) => b.id !== booking.id && !['DENIED', 'CANCELLED'].includes(b.status));
+      if (othersStillBooked) {
+        invoiceIds = [];
+        if ((group.ghlInvoiceId && booking.depositAmount > 0) || group.ghlRemainderInvoiceId) {
+          warning = "This dog is on the family's combined invoice, which was left as-is because it also covers the other dogs. Adjust or refund this dog's part in CX if needed.";
+        }
+        // If everyone else is already done, this dog was the one holding up
+        // the family's balance invoice — send it before cancelling, so a GHL
+        // failure leaves this booking as-is for a retry.
+        const balance = await sendGroupRemainderIfReady({
+          client, groupId: booking.groupId, current: { id: booking.id, status: 'CANCELLED' }, locationId, token,
+        });
+        if (!balance.ok) return { status: balance.status, body: { error: balance.error } };
+        groupBalanceSent = balance.sent;
+      } else {
+        invoiceIds = [group.ghlInvoiceId, group.ghlRemainderInvoiceId];
+      }
+    }
+
     // Not best-effort like the void in sendRemainderInvoice: if this fails the
     // booking stays as-is so staff can retry, rather than leaving an open
     // invoice behind with no booking left on screen to remind anyone of it.
-    for (const invoiceId of [booking.ghlInvoiceId, booking.ghlRemainderInvoiceId].filter(Boolean)) {
+    for (const invoiceId of invoiceIds.filter(Boolean)) {
       const invoiceStatus = await getInvoiceStatus(invoiceId, locationId, token);
       if (invoiceStatus.paid) {
         anyPaid = true;
@@ -900,7 +1451,10 @@ router.put('/:id/cancel', asyncHandler(async (req, res) => {
         cancellationPaymentOutcome,
       },
     });
-    return { status: 200, body: { booking: updated, anyPaid, anyVoided } };
+    return {
+      status: 200,
+      body: { booking: updated, anyPaid, anyVoided, ...(booking.groupId ? { warning, groupBalanceSent } : {}) },
+    };
   });
 
   if (result === null) {
@@ -932,7 +1486,7 @@ router.put('/:id/check-in', asyncHandler(async (req, res) => {
     return res.status(400).json({ error: `Cannot check in a booking with status ${booking.status}` });
   }
 
-  const result = await withBookingLock(booking.id, async () => {
+  const result = await withBookingLock(lockKeyFor(booking), async () => {
     // Staff don't always click Check In the moment a dog actually arrives (short-staffed,
     // busy front desk) — lets them back-date to when it really happened instead of
     // silently billing from whenever they got around to clicking the button. Defaults to
@@ -965,7 +1519,17 @@ router.put('/:id/check-in', asyncHandler(async (req, res) => {
     // sendRemainderInvoice() for why this bills the originally booked dates,
     // not whatever the real stay turns out to be.
     let remainderResult = null;
-    if (client.finalInvoiceTiming === 'at_checkin') {
+    let groupBalancePending = false;
+    if (client.finalInvoiceTiming === 'at_checkin' && booking.groupId) {
+      // A family gets one balance invoice once its last dog is checked in.
+      // Each dog is billed from its real drop-off date to its booked pick-up.
+      const groupResult = await sendGroupRemainderIfReady({
+        client, groupId: booking.groupId, current: { id: booking.id, status: 'ACTIVE', actualStartDate }, locationId, token,
+      });
+      if (!groupResult.ok) return { status: groupResult.status, body: { error: groupResult.error } };
+      if (groupResult.pending) groupBalancePending = true;
+      else if (!groupResult.alreadySent) remainderResult = groupResult;
+    } else if (client.finalInvoiceTiming === 'at_checkin') {
       const service = client.services.find((s) => s.serviceType === booking.serviceType);
       if (!service) return { status: 400, body: { error: `${booking.serviceType} is no longer configured for this client` } };
       remainderResult = await sendRemainderInvoice({ client, booking, service, locationId, token });
@@ -979,7 +1543,8 @@ router.put('/:id/check-in', asyncHandler(async (req, res) => {
         actualStartDate,
         dropOffTime,
         vaccineCheckDropoff: JSON.stringify(vaccineCheck),
-        ...(remainderResult?.remainderInvoiceId ? { ghlRemainderInvoiceId: remainderResult.remainderInvoiceId } : {}),
+        // A family's balance invoice is stored on its group, not on each dog.
+        ...(remainderResult?.remainderInvoiceId && !booking.groupId ? { ghlRemainderInvoiceId: remainderResult.remainderInvoiceId } : {}),
       },
     });
 
@@ -988,10 +1553,11 @@ router.put('/:id/check-in', asyncHandler(async (req, res) => {
       body: {
         booking: updated,
         ...(remainderResult ? {
-          remainder: remainderResult.remainder,
-          remainderInvoiceId: remainderResult.remainderInvoiceId,
-          autoChargeAttempted: remainderResult.autoChargeAttempted,
+          remainder: remainderResult.remainder ?? 0,
+          remainderInvoiceId: remainderResult.remainderInvoiceId ?? null,
+          autoChargeAttempted: remainderResult.autoChargeAttempted ?? false,
         } : {}),
+        ...(booking.groupId ? { groupBalancePending } : {}),
       },
     };
   });
@@ -1024,7 +1590,7 @@ router.put('/:id/check-out', asyncHandler(async (req, res) => {
     return res.status(400).json({ error: `${booking.serviceType} is no longer configured for this client` });
   }
 
-  const result = await withBookingLock(booking.id, async () => {
+  const result = await withBookingLock(lockKeyFor(booking), async () => {
     // Bill for what actually happened (extended stay, early pickup, etc.), not
     // what was originally booked — actualStartDate was already set at Check In;
     // actualEndDate is "today" (real pickup date) instead of the booked endDate.
@@ -1049,7 +1615,24 @@ router.put('/:id/check-out', asyncHandler(async (req, res) => {
     let remainder = 0;
     let remainderInvoiceId = booking.ghlRemainderInvoiceId;
     let autoChargeAttempted = false;
-    if (client.finalInvoiceTiming !== 'at_checkin') {
+    let groupFields = {};
+    if (booking.groupId) {
+      // A family gets one balance invoice when its last dog is done. This
+      // runs under either timing: with 'at_checkin' it normally finds the
+      // invoice already sent, and only waits if a sibling isn't checked in yet.
+      const groupResult = await sendGroupRemainderIfReady({
+        client, groupId: booking.groupId, current: { id: booking.id, status: 'COMPLETED', actualEndDate }, locationId, token,
+      });
+      if (!groupResult.ok) return { status: groupResult.status, body: { error: groupResult.error } };
+      remainder = groupResult.remainder ?? 0;
+      remainderInvoiceId = groupResult.remainderInvoiceId ?? null;
+      autoChargeAttempted = groupResult.autoChargeAttempted ?? false;
+      groupFields = {
+        groupBalancePending: !!groupResult.pending,
+        groupBalanceAlreadySent: !!groupResult.alreadySent,
+        groupDogCount: groupResult.dogCount ?? null,
+      };
+    } else if (client.finalInvoiceTiming !== 'at_checkin') {
       const remainderResult = await sendRemainderInvoice({ client, booking: { ...booking, actualEndDate }, service, locationId, token });
       if (!remainderResult.ok) return { status: remainderResult.status, body: { error: remainderResult.error } };
       remainder = remainderResult.remainder;
@@ -1059,7 +1642,8 @@ router.put('/:id/check-out', asyncHandler(async (req, res) => {
 
     const updated = await db.booking.update({
       where: { id: req.params.id },
-      data: { status: 'COMPLETED', actualEndDate, pickUpTime, ghlRemainderInvoiceId: remainderInvoiceId },
+      // A family's balance invoice is stored on its group, not on each dog.
+      data: { status: 'COMPLETED', actualEndDate, pickUpTime, ...(booking.groupId ? {} : { ghlRemainderInvoiceId: remainderInvoiceId }) },
     });
 
     // autoChargeAttempted only means the charge request was accepted by GHL's
@@ -1075,12 +1659,93 @@ router.put('/:id/check-out', asyncHandler(async (req, res) => {
         remainderInvoiceId,
         autoChargeAttempted,
         invoicedAtCheckIn: client.finalInvoiceTiming === 'at_checkin',
+        ...groupFields,
       },
     };
   });
 
   if (result === null) {
     return res.status(409).json({ error: 'This booking is already being checked out — please wait a moment and refresh.' });
+  }
+  res.status(result.status).json(result.body);
+}));
+
+// PUT /api/bookings/:id/undo-check-out
+// COMPLETED -> ACTIVE, for when staff checked out the wrong dog or too early.
+// An unpaid balance invoice from that check-out is voided so the next real
+// Check Out can bill fresh; a paid one is left alone (refunds are a staff
+// decision made in GHL). A deposit voided at check-out stays void — the next
+// check-out sees $0 paid on it and folds the full amount back into the balance.
+router.put('/:id/undo-check-out', asyncHandler(async (req, res) => {
+  const locationId = req.query.location_id;
+  if (!locationId) return res.status(400).json({ error: 'location_id required' });
+  const client = await getClient(locationId);
+  if (!client) return res.status(404).json({ error: 'Client not found' });
+  const token = requireGhlToken(client);
+
+  const booking = await db.booking.findUnique({ where: { id: req.params.id } });
+  if (!booking || booking.clientId !== client.id) return res.status(404).json({ error: 'Booking not found' });
+  if (booking.status !== 'COMPLETED') {
+    return res.status(400).json({ error: `Cannot undo check-out for a booking with status ${booking.status}` });
+  }
+
+  const result = await withBookingLock(lockKeyFor(booking), async () => {
+    // A family's invoices live on its group. Voiding the family's balance
+    // invoice is still right here: it gets rebuilt, with every dog that's
+    // checked out, once this dog checks out again (see sendGroupRemainderIfReady).
+    const group = booking.groupId ? await db.bookingGroup.findUnique({ where: { id: booking.groupId } }) : null;
+    let ghlRemainderInvoiceId = group ? group.ghlRemainderInvoiceId : booking.ghlRemainderInvoiceId;
+    const depositInvoiceId = group ? group.ghlInvoiceId : booking.ghlInvoiceId;
+    let remainderInvoiceVoided = false;
+    let warning = null;
+
+    // With 'at_checkin' timing the balance invoice came from Check In, not
+    // Check Out, and the next Check Out won't re-send one — voiding it here
+    // would leave the stay unbilled.
+    if (ghlRemainderInvoiceId && client.finalInvoiceTiming !== 'at_checkin') {
+      // Not best-effort: if the void fails, the booking stays COMPLETED so
+      // staff can retry instead of ending up with two balance invoices later.
+      const invoiceStatus = await getInvoiceStatus(ghlRemainderInvoiceId, locationId, token);
+      if (invoiceStatus.paid) {
+        warning = group
+          ? "The family's combined balance invoice was already paid, so it was left as-is. Handle any refund in CX."
+          : 'The balance invoice from this check-out was already paid, so it was left as-is. Handle any refund in CX.';
+      } else {
+        if (invoiceStatus.status !== 'void') {
+          await voidInvoice(ghlRemainderInvoiceId, locationId, token);
+          remainderInvoiceVoided = true;
+        }
+        ghlRemainderInvoiceId = null;
+      }
+    }
+
+    // Auto-charge bills the Stripe customer directly, not the GHL invoice, so
+    // an "unpaid" invoice doesn't prove the card wasn't charged.
+    if (remainderInvoiceVoided && client.balanceAutoChargeWebhookUrl) {
+      warning = 'Auto-charge is on for this business. Check CX Transactions in case the card was already charged, and refund it there if so.';
+    } else if (remainderInvoiceVoided && group) {
+      warning = "The family's combined balance invoice covered every dog, so a new one for all of them will be sent when this dog checks out again.";
+    }
+
+    let depositInvoiceVoid = false;
+    if (depositInvoiceId) {
+      const depositStatus = await getInvoiceStatus(depositInvoiceId, locationId, token).catch(() => null);
+      depositInvoiceVoid = depositStatus?.status === 'void';
+    }
+
+    const [updated] = await db.$transaction([
+      db.booking.update({
+        where: { id: booking.id },
+        data: { status: 'ACTIVE', actualEndDate: null, ...(group ? {} : { ghlRemainderInvoiceId }) },
+      }),
+      ...(group ? [db.bookingGroup.update({ where: { id: group.id }, data: { ghlRemainderInvoiceId } })] : []),
+    ]);
+
+    return { status: 200, body: { booking: updated, remainderInvoiceVoided, depositInvoiceVoid, warning } };
+  });
+
+  if (result === null) {
+    return res.status(409).json({ error: 'This booking is already being updated — please wait a moment and refresh.' });
   }
   res.status(result.status).json(result.body);
 }));

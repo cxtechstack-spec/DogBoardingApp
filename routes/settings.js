@@ -5,13 +5,15 @@
 // to the client derived from location_id — a bare `where: { id }` lets one
 // client reference or modify another client's data by guessing/reusing an ID.
 
-import { Router } from 'express';
+import express, { Router } from 'express';
 import db from '../lib/db.js';
 import { asyncHandler } from '../lib/async-handler.js';
 import { ghlRequest } from '../lib/ghl.js';
 import { encrypt, decrypt } from '../lib/crypto.js';
 import { listCustomObjectTypes, getObjectFields } from '../lib/ghl-contacts.js';
 import { getAuthUrl, exchangeCodeForTokens, getUserEmail } from '../lib/google-calendar.js';
+import { uploadToMediaLibrary } from '../lib/ghl-media.js';
+import { whiteLabel } from '../lib/white-label.js';
 
 const router = Router();
 
@@ -60,7 +62,7 @@ router.put('/ghl-connection', asyncHandler(async (req, res) => {
   const check = await ghlRequest('GET', '/contacts/', { params: { locationId, limit: 1 }, token: apiToken });
   if (!check.ok) {
     const detail = check.data?.message || check.data?.error || `HTTP ${check.status}`;
-    return res.status(400).json({ error: `That token could not access this GHL location: ${detail}` });
+    return res.status(400).json({ error: `That token could not access this CX location: ${whiteLabel(detail)}` });
   }
 
   const client = await getOrCreateClient(locationId);
@@ -153,7 +155,7 @@ router.delete('/google-connection', asyncHandler(async (req, res) => {
 // behalf, so they need that business's own connected token.
 function requireGhlToken(client) {
   if (!client.ghlApiTokenEncrypted) {
-    const err = new Error('Connect your GHL account first');
+    const err = new Error('Connect your ConnectXperts (CX) account first');
     err.statusCode = 400;
     throw err;
   }
@@ -208,6 +210,9 @@ router.put('/dog-object-mapping', asyncHandler(async (req, res) => {
     dogFeedingFieldKey,
     dogBehavioralFieldKey,
     dogMedsFieldKey,
+    dogVetNameFieldKey,
+    dogVetPhoneFieldKey,
+    dogAllergiesFieldKey,
     dogVaccineFieldKeys,
   } = req.body;
   if (!dogObjectKey || !dogNameFieldKey) {
@@ -225,6 +230,9 @@ router.put('/dog-object-mapping', asyncHandler(async (req, res) => {
       dogFeedingFieldKey: dogFeedingFieldKey || null,
       dogBehavioralFieldKey: dogBehavioralFieldKey || null,
       dogMedsFieldKey: dogMedsFieldKey || null,
+      dogVetNameFieldKey: dogVetNameFieldKey || null,
+      dogVetPhoneFieldKey: dogVetPhoneFieldKey || null,
+      dogAllergiesFieldKey: dogAllergiesFieldKey || null,
       dogVaccineFieldKeys: JSON.stringify(Array.isArray(dogVaccineFieldKeys) ? dogVaccineFieldKeys : []),
     },
   });
@@ -411,23 +419,115 @@ router.post('/units', asyncHandler(async (req, res) => {
   res.status(201).json({ unit });
 }));
 
+// A sanity cap on Unit.maxDogs, not a business rule.
+const MAX_DOGS_PER_UNIT = 10;
+
+// Unit photos are shown as <img src> on staff pages, so only real https links
+// are stored — never javascript:, data:, or plain http. Returns the trimmed
+// link, null for "remove the photo", or false if it's not acceptable.
+function normalizeImageUrl(value) {
+  if (value === null) return null;
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (!trimmed.startsWith('https://') || trimmed.length > 2048) return false;
+  try {
+    new URL(trimmed);
+  } catch {
+    return false;
+  }
+  return trimmed;
+}
+
 // PUT /api/settings/units/:id
 // Renames an existing unit — e.g. relabeling "Kennel 1" without having to
-// remove and re-add it (which would orphan any bookings already linked to it).
+// remove and re-add it (which would orphan any bookings already linked to it)
+// — and/or sets how many dogs from one household it can hold (maxDogs), and
+// its photo (imageUrl: an https link, or empty to remove it).
 router.put('/units/:id', asyncHandler(async (req, res) => {
   const locationId = req.query.location_id;
   if (!locationId) return res.status(400).json({ error: 'location_id required' });
 
-  const { name } = req.body;
-  if (!name) return res.status(400).json({ error: 'name required' });
+  const { name, maxDogs, imageUrl } = req.body;
+  if (name === undefined && maxDogs === undefined && imageUrl === undefined) {
+    return res.status(400).json({ error: 'name, maxDogs, or imageUrl required' });
+  }
+  if (name !== undefined && !name) return res.status(400).json({ error: 'name cannot be blank' });
+  if (maxDogs !== undefined && (!Number.isInteger(maxDogs) || maxDogs < 1 || maxDogs > MAX_DOGS_PER_UNIT)) {
+    return res.status(400).json({ error: `maxDogs must be a whole number from 1 to ${MAX_DOGS_PER_UNIT}` });
+  }
+  const cleanImageUrl = imageUrl === undefined ? undefined : normalizeImageUrl(imageUrl);
+  if (cleanImageUrl === false) {
+    return res.status(400).json({ error: 'imageUrl must be a full https:// link, or empty to remove the photo' });
+  }
 
   const client = await getOrCreateClient(locationId);
   const unit = await db.unit.findUnique({ where: { id: req.params.id }, include: { capacityPool: true } });
   if (!unit || unit.capacityPool.clientId !== client.id) return res.status(404).json({ error: 'Unit not found' });
 
-  const updated = await db.unit.update({ where: { id: req.params.id }, data: { name } });
+  const updated = await db.unit.update({
+    where: { id: req.params.id },
+    data: {
+      ...(name !== undefined ? { name } : {}),
+      ...(maxDogs !== undefined ? { maxDogs } : {}),
+      ...(cleanImageUrl !== undefined ? { imageUrl: cleanImageUrl } : {}),
+    },
+  });
   res.json({ unit: updated });
 }));
+
+// POST /api/settings/units/:id/image
+// Body: the raw image file (Content-Type image/jpeg, image/png, image/webp or
+// image/gif) — sent as-is from the browser, so no upload library is needed.
+// Uploads it to this business's own GHL Media Library and saves the returned
+// link as the unit's imageUrl. The old photo, if any, is left in their Media
+// Library untouched — this app never deletes a business's files.
+const UNIT_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+const UNIT_IMAGE_TYPES = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+// The browser's Content-Type is only a claim, so the file's first bytes are
+// checked to confirm it really is that kind of image before it goes to GHL.
+function sniffImageType(buffer) {
+  if (buffer.length < 12) return null;
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+  if (buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (buffer.subarray(0, 4).toString('ascii') === 'GIF8') return 'image/gif';
+  if (buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return null;
+}
+
+router.post('/units/:id/image',
+  express.raw({ type: Object.keys(UNIT_IMAGE_TYPES), limit: UNIT_IMAGE_MAX_BYTES }),
+  asyncHandler(async (req, res) => {
+    const locationId = req.query.location_id;
+    if (!locationId) return res.status(400).json({ error: 'location_id required' });
+
+    const claimedType = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (!UNIT_IMAGE_TYPES[claimedType] || !Buffer.isBuffer(req.body) || !req.body.length) {
+      return res.status(400).json({ error: 'Send a JPG, PNG, WebP or GIF image' });
+    }
+    if (sniffImageType(req.body) !== claimedType) {
+      return res.status(400).json({ error: "That file isn't a valid JPG, PNG, WebP or GIF image" });
+    }
+
+    // Ownership is checked before anything is sent to GHL.
+    const client = await getOrCreateClient(locationId);
+    const unit = await db.unit.findUnique({ where: { id: req.params.id }, include: { capacityPool: true } });
+    if (!unit || unit.capacityPool.clientId !== client.id) return res.status(404).json({ error: 'Unit not found' });
+    const token = requireGhlToken(client);
+
+    const safeName = unit.name.replace(/[^a-z0-9]+/gi, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'unit';
+    const fileName = `kennel-${safeName}-${Date.now()}.${UNIT_IMAGE_TYPES[claimedType]}`;
+    const { url } = await uploadToMediaLibrary({ buffer: req.body, contentType: claimedType, fileName, token });
+
+    const updated = await db.unit.update({ where: { id: unit.id }, data: { imageUrl: url } });
+    res.json({ unit: updated });
+  }));
 
 // DELETE /api/settings/units/:id
 // Fails if any booking is still linked to this unit (foreign key restriction).

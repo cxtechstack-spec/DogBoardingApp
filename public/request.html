@@ -884,7 +884,7 @@
     const depositNote = document.getElementById('deposit-note');
     if (grandDeposit > 0) {
       depositNote.textContent = multiple
-        ? `A total deposit of $${grandDeposit.toFixed(2)} will be due once your requests are approved — you'll get payment links by email at that time.`
+        ? `A total deposit of $${grandDeposit.toFixed(2)} will be due once your requests are approved — you'll get one payment link by email covering all of your dogs.`
         : `A deposit of $${grandDeposit.toFixed(2)} will be due once your request is approved — you'll get a payment link by email at that time.`;
       depositNote.style.display = 'block';
     } else {
@@ -948,33 +948,45 @@
     const allEntries = [...state.cart, currentEntry];
     const multiple = allEntries.length > 1;
 
-    let submittedCount = 0;
-    for (const entry of allEntries) {
-      const res = await fetch(API('/api/bookings'), {
+    const requestBody = (entry) => ({
+      serviceType: entry.serviceType,
+      startDate: entry.startDate,
+      endDate: entry.endDate,
+      dropOffTime: entry.dropOffTime,
+      pickUpTime: entry.pickUpTime,
+      addOnsSelected: Object.entries(entry.selectedAddOns).map(([addOnId, qty]) => ({ addOnId, qty })),
+      ghlDogObjectId: entry.ghlDogObjectId,
+      ghlOwnerContactId: state.contact.id,
+    });
+
+    // Several dogs go in as one family booking: all-or-nothing on the server,
+    // and the owner gets one combined deposit and balance invoice instead of
+    // one per dog.
+    const submitBtn = document.getElementById('submit-btn');
+    submitBtn.disabled = true;
+    const res = multiple
+      ? await fetch(API('/api/bookings/group'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          serviceType: entry.serviceType,
-          startDate: entry.startDate,
-          endDate: entry.endDate,
-          dropOffTime: entry.dropOffTime,
-          pickUpTime: entry.pickUpTime,
-          addOnsSelected: Object.entries(entry.selectedAddOns).map(([addOnId, qty]) => ({ addOnId, qty })),
-          ghlDogObjectId: entry.ghlDogObjectId,
-          ghlOwnerContactId: state.contact.id,
-        }),
+        body: JSON.stringify({ bookings: allEntries.map(requestBody) }),
+      })
+      : await fetch(API('/api/bookings'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody(currentEntry)),
       });
 
-      if (!res.ok) {
-        const { error } = await res.json();
-        errorEl.textContent = submittedCount > 0
-          ? `${submittedCount} of ${allEntries.length} requests were submitted, but ${entry.dogName} failed: ${error}. Please contact the business to confirm what went through.`
-          : `${entry.dogName}: ${error}`;
-        errorEl.style.display = 'block';
-        return;
-      }
-      submittedCount++;
+    if (!res.ok) {
+      const { error, index } = await res.json().catch(() => ({}));
+      const dogName = multiple && Number.isInteger(index) ? allEntries[index]?.dogName : (multiple ? null : currentEntry.dogName);
+      errorEl.textContent = multiple
+        ? `${dogName ? `${dogName}: ` : ''}${error || 'Something went wrong.'} None of your requests were submitted. Please fix this and try again.`
+        : `${dogName}: ${error || 'Something went wrong.'}`;
+      errorEl.style.display = 'block';
+      submitBtn.disabled = false;
+      return;
     }
+    submitBtn.disabled = false;
 
     const grandDeposit = allEntries.reduce((sum, e) => sum + e.quote.deposit, 0);
     document.getElementById('done-message').textContent = grandDeposit > 0

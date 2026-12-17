@@ -48,6 +48,7 @@ model Client {
   addOns                       AddOn[]
   capacityPools                CapacityPool[]
   bookings                     Booking[]
+  bookingGroups                BookingGroup[]
   // Combined cap on add-on selections per day, across the whole add-on list
   // (not per individual add-on) — e.g. Dock Diving + Agility together can hit this cap.
   maxAddOnsPerDay              Int               @default(1)
@@ -71,6 +72,9 @@ model Client {
   dogFeedingFieldKey           String?
   dogBehavioralFieldKey        String?
   dogMedsFieldKey              String?
+  dogVetNameFieldKey           String?
+  dogVetPhoneFieldKey          String?
+  dogAllergiesFieldKey         String?
   // JSON array of field keys — zero or more vaccine-expiration date fields.
   // "Current" means every listed field has a value and it isn't in the past.
   dogVaccineFieldKeys          String            @default("[]")
@@ -118,6 +122,12 @@ model Unit {
   capacityPoolId String
   capacityPool   CapacityPool @relation(fields: [capacityPoolId], references: [id])
   name           String
+  // How many dogs this unit can hold at once. Over 1, only dogs from the same
+  // household ever share it (see routes/bookings.js's checkUnitFits).
+  maxDogs        Int          @default(1)
+  // Photo of the unit, shown in Settings and on the calendar. A plain https
+  // link for now (no uploads yet); null when none is set.
+  imageUrl       String?
   bookings       Booking[]
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
@@ -163,48 +173,48 @@ model AddOn {
 // One booking record per stay.
 // Dog and owner data are NOT copied here — read live from GHL using the stored IDs.
 model Booking {
-  id                    String        @id @default(cuid())
-  clientId              String
-  client                Client        @relation(fields: [clientId], references: [id])
-  ghlDogObjectId        String // GHL Custom Object record ID for the dog
-  ghlOwnerContactId     String // GHL Contact ID for the owner
-  serviceType           ServiceType
-  startDate             DateTime // As booked — the final bill uses actualStartDate/actualEndDate instead (see lib/quote.js)
-  endDate               DateTime // As booked
+  id                         String        @id @default(cuid())
+  clientId                   String
+  client                     Client        @relation(fields: [clientId], references: [id])
+  ghlDogObjectId             String // GHL Custom Object record ID for the dog
+  ghlOwnerContactId          String // GHL Contact ID for the owner
+  serviceType                ServiceType
+  startDate                  DateTime // As booked — the final bill uses actualStartDate/actualEndDate instead (see lib/quote.js)
+  endDate                    DateTime // As booked
   // Requested drop-off/pick-up time of day, "HH:MM" 24-hour — scheduling
   // info for staff only. Never factors into billing (see lib/quote.js),
   // which is still computed purely from startDate/endDate. Nullable at the
   // DB level so existing bookings don't need a backfill; the API requires
   // both on every new booking (see POST /api/bookings).
-  dropOffTime           String?
-  pickUpTime            String?
+  dropOffTime                String?
+  pickUpTime                 String?
   // Real drop-off/pickup dates, set at Check In / Check Out. The final invoice
   // is computed from these, not startDate/endDate, so an extended or
   // early-ended stay is billed for what actually happened, not what was
   // originally booked. Null until each respective action occurs.
-  actualStartDate       DateTime?
-  actualEndDate         DateTime?
-  unitId                String? // Assigned physical unit — null until confirmed
-  unit                  Unit?         @relation(fields: [unitId], references: [id])
+  actualStartDate            DateTime?
+  actualEndDate              DateTime?
+  unitId                     String? // Assigned physical unit — null until confirmed
+  unit                       Unit?         @relation(fields: [unitId], references: [id])
   // JSON: array of { addOnId, name, price, qty } — snapshot at time of booking
-  addOnsSelected        String        @default("[]")
-  status                BookingStatus @default(REQUESTED)
-  denialReason          String? // Optional staff note when status is DENIED
-  lockedRate            Float // Snapshot of base rate at time of booking
-  ghlInvoiceId          String? // Deposit invoice, set once created in GHL
-  ghlRemainderInvoiceId String? // Balance-due invoice, set at Check Out
+  addOnsSelected             String        @default("[]")
+  status                     BookingStatus @default(REQUESTED)
+  denialReason               String? // Optional staff note when status is DENIED
+  lockedRate                 Float // Snapshot of base rate at time of booking
+  ghlInvoiceId               String? // Deposit invoice, set once created in GHL
+  ghlRemainderInvoiceId      String? // Balance-due invoice, set at Check Out
   // Captured from the deposit invoice's paid transaction (once it's actually
   // paid) — the Stripe Customer ID needed to auto-charge the final balance at
   // Check Out via this client's balanceAutoChargeWebhookUrl. Null until the
   // deposit is paid and a check-in/check-out has run the capture.
-  stripeCustomerId      String?
+  stripeCustomerId           String?
   // JSON: { checked: bool, timestamp: ISO, details: {} }
-  vaccineCheckBooking   String?
-  vaccineCheckDropoff   String?
+  vaccineCheckBooking        String?
+  vaccineCheckDropoff        String?
   // Set once this booking is pushed to the business's connected Google
   // Calendar at Confirm time (see lib/google-calendar-sync.js). Null if the
   // business isn't connected, or sync hasn't run/succeeded yet.
-  googleEventId         String?
+  googleEventId              String?
   // Cancellation log — set together by PUT /:id/cancel so there's a record
   // tied to the payment history of what was cancelled, why, and what staff
   // decided to do with any money already paid. The outcome is a record of
@@ -213,8 +223,31 @@ model Booking {
   cancelledAt                DateTime?
   cancellationReason         String?
   cancellationPaymentOutcome String?
-  createdAt             DateTime      @default(now())
-  updatedAt             DateTime      @updatedAt
+  // Family bookings: dogs requested together share one deposit invoice and
+  // one balance invoice, stored on the group instead of on each booking (so
+  // ghlInvoiceId/ghlRemainderInvoiceId stay null on grouped bookings).
+  groupId                    String?
+  group                      BookingGroup? @relation(fields: [groupId], references: [id])
+  // This dog's line on the group's combined deposit invoice, set when that
+  // invoice is created. Null on single-dog bookings and on grouped ones whose
+  // deposit hasn't been invoiced yet; it's what the balance invoice credits.
+  depositAmount              Float?
+  createdAt                  DateTime      @default(now())
+  updatedAt                  DateTime      @updatedAt
+}
+
+// A household's dogs requested together in one submission (see
+// POST /api/bookings/group), billed as one family on combined invoices.
+model BookingGroup {
+  id                    String    @id @default(cuid())
+  clientId              String
+  client                Client    @relation(fields: [clientId], references: [id])
+  ghlOwnerContactId     String
+  ghlInvoiceId          String? // Combined deposit invoice, sent at the first Confirm
+  ghlRemainderInvoiceId String? // Combined balance invoice, sent once every dog is done
+  bookings              Booking[]
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
 }
 
 enum ServiceType {
